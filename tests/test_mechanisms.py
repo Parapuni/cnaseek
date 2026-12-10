@@ -5,9 +5,12 @@ import numpy as np
 import pytest
 
 from cnaseek.binning import generate_reference_bins
+from cnaseek.classifier import classify_hccna_events
+from cnaseek.cn_caller import call_copy_numbers_m3, compute_callable_bin_mask, refine_clonal_homdels
 from cnaseek.config import get_preset_config
 from cnaseek.io.hcbench_export import align_chromosome_haplotypes_to_gt
 from cnaseek.pipeline import CNASeekInput, CNASeekPipeline
+from cnaseek.segmentation import Segment
 
 
 def _synth_from_gt(
@@ -314,3 +317,227 @@ def test_m14_m15_m16_arm_whole_chrom_snp_desert_high_amp(chr21_22_bins):
     d_h1 = res.cn.cell_hap1[desert_slice, 10:]
     d_h2 = res.cn.cell_hap2[desert_slice, 10:]
     assert np.mean((d_h1 == 1) & (d_h2 == 1)) > 0.95
+
+
+def test_m17_focal_clonal_homdel_and_unmappable_guard(chr21_22_bins):
+    n_bins = len(chr21_22_bins)
+    cells_per_clone = 6
+    truth = np.repeat(np.arange(10), cells_per_clone)
+    tumor = truth > 0
+    target = truth == 1
+    focal = slice(62, 67)
+    gap = slice(25, 30)
+    gt1 = np.ones((n_bins, truth.size), dtype=int)
+    gt2 = np.ones_like(gt1)
+    gt1[270:360, tumor], gt2[270:360, tumor] = 2, 0
+    for g in range(1, 10):
+        signature = slice(480 + 50 * (g - 1), 520 + 50 * (g - 1))
+        gt1[signature, truth == g] = 3
+    gt1[focal, target] = gt2[focal, target] = 0
+
+    inp = _synth_from_gt(
+        gt1, gt2, chr21_22_bins["region"].tolist(), [f"cell{i}" for i in range(truth.size)],
+        reads_per_copy=45.0,
+    )
+    # Shared spatial coverage noise in the target clone reduces its RDR weight in joint PELT.
+    rng = np.random.default_rng(809)
+    retained = 0.82 + 0.16 * np.sin(2.0 * np.pi * np.arange(n_bins) / 24)
+    inp.raw_counts[:, target] = rng.binomial(inp.raw_counts[:, target], retained[:, None])
+    block_retained = retained[inp.block_to_bin, None]
+    inp.block_A[:, target] = rng.binomial(inp.block_A[:, target], block_retained)
+    inp.block_B[:, target] = rng.binomial(inp.block_B[:, target], block_retained)
+    inp.raw_counts[focal, target] = 0
+    inp.raw_counts[gap] = 0
+    inp.normal_ref_counts[gap] = 0
+    gap_blocks = (inp.block_to_bin >= gap.start) & (inp.block_to_bin < gap.stop)
+    inp.block_A[gap_blocks] = inp.block_B[gap_blocks] = 0
+    inp.rdr = CNASeekPipeline.compute_rdr_from_counts(inp.raw_counts, inp.normal_ref_counts)
+
+    baseline = CNASeekPipeline(config=get_preset_config("Full_v2", detect_clonal_homdel=False)).run(inp)
+    refined = CNASeekPipeline(preset="Full_v2").run(inp)
+    assert refined.clustering.selected_k == 10
+    assert sum(not is_normal for is_normal in refined.clustering.normal_clones.values()) == 9
+    np.testing.assert_array_equal(refined.clustering.clone_int, baseline.clustering.clone_int)
+    assert refined.segments == baseline.segments
+    assert refined.cn.clone_ploidy == baseline.cn.clone_ploidy
+    assert refined.cn.clone_ploidy_ambiguous == baseline.cn.clone_ploidy_ambiguous
+
+    for res in (refined, CNASeekPipeline(preset="+M1+M2").run(inp)):
+        target_g = res.clustering.clone_int[np.flatnonzero(target)[0]]
+        np.testing.assert_array_equal(res.clustering.clone_int == target_g, target)
+        clone_total = res.cn.clone_hap1 + res.cn.clone_hap2
+        cell_total = res.cn.cell_hap1 + res.cn.cell_hap2
+        np.testing.assert_array_equal(np.flatnonzero(clone_total[:, target_g] == 0), np.arange(62, 67))
+        assert np.mean(cell_total[focal, target] == 0) > 0.95
+        assert np.all(clone_total[:, np.arange(clone_total.shape[1]) != target_g] > 0)
+        assert np.all(cell_total[focal, ~target] > 0)
+        assert not res.cn.callable_mask[gap].any()
+        assert np.all(clone_total[gap] > 0)
+        assert np.all(cell_total[gap] > 0)
+
+        events = res.classification.clone_segments_df
+        deletions = events.loc[(events["clone"] == res.clustering.unique_clones[target_g])
+                               & (events["filtered_type"] == "DEL")]
+        assert deletions[["Start", "End", "n_bins"]].to_records(index=False).tolist() == [(6_200_001, 6_700_000, 5)]
+
+    baseline_total = baseline.cn.clone_hap1 + baseline.cn.clone_hap2
+    assert np.all(baseline_total[focal, baseline.clustering.clone_int[np.flatnonzero(target)[0]]] > 0)
+
+
+def _call_with_known_clones(bin_df, raw, bin_A, bin_B, clone_int, normal_ref, boundaries):
+    """Exercise M3 and M2b with a fixed upstream partition and known clone assignments."""
+    clone_names = [f"clone{g}" for g in np.unique(clone_int)]
+    normal_cells = clone_int == 0
+    normal_clones = {name: bool(normal_cells[clone_int == g].all()) for g, name in enumerate(clone_names)}
+    rdr = CNASeekPipeline.compute_rdr_from_counts(raw, np.ones(len(bin_df)))
+    segments = [Segment("chr21", s, e) for s, e in zip(boundaries[:-1], boundaries[1:])]
+    cfg = get_preset_config("Full_v2")
+    return call_copy_numbers_m3(
+        rdr, bin_A, bin_B, raw, segments, np.array(clone_names)[clone_int], clone_int,
+        clone_names, normal_cells, normal_clones, bin_df, cfg, normal_ref_counts=normal_ref,
+    )
+
+
+def test_m18_homdel_negative_and_positive_edge_controls(chr21_22_bins):
+    bin_df = chr21_22_bins.iloc[:240]
+    n_bins = len(bin_df)
+    clone_int = np.repeat([0, 1], 6)
+    focal = slice(64, 69)
+    reference = np.full(n_bins, 200)
+    gt_A = np.ones((n_bins, clone_int.size), dtype=int)
+    gt_B = np.ones_like(gt_A)
+    gt_A[:, 6:] = gt_B[:, 6:] = 2
+    gt_A[focal, 6:] = gt_B[focal, 6:] = 0
+    cn = _call_with_known_clones(
+        bin_df, 13 * (gt_A + gt_B), 3 * gt_A, 3 * gt_B, clone_int, reference, [0, n_bins],
+    )
+    assert cn.clone_ploidy["clone1"] == pytest.approx(4.0)
+    assert cn.clone_ploidy_ambiguous["clone1"] is True
+    np.testing.assert_array_equal(cn.clone_hap1[:, 1], gt_A[:, 6])
+    np.testing.assert_array_equal(cn.clone_hap2[:, 1], gt_B[:, 6])
+    assert np.all((cn.cell_hap1 + cn.cell_hap2)[focal, 6:] == 0)
+
+    # Both tumor clones share a deletion without internal normal cells.
+    gt_A[:, :6], gt_B[:, :6] = 2, 0
+    gt_A[focal] = gt_B[focal] = 0
+    raw = 13 * (gt_A + gt_B)
+    clone_names = ["clone0", "clone1"]
+    no_normals = np.zeros(clone_int.size, dtype=bool)
+    normal_clones = dict.fromkeys(clone_names, False)
+    cfg = get_preset_config("Full_v2")
+    rdr = CNASeekPipeline.compute_rdr_from_counts(raw, reference)
+    segments = [Segment("chr21", 0, n_bins)]
+    for ref in (None, reference):
+        cn = call_copy_numbers_m3(
+            rdr, 3 * gt_A, 3 * gt_B, raw, segments, np.array(clone_names)[clone_int], clone_int,
+            clone_names, no_normals, normal_clones, bin_df, cfg, normal_ref_counts=ref,
+        )
+        assert np.all(cn.callable_mask[focal] == (ref is not None))
+        assert np.all(((cn.clone_hap1 + cn.clone_hap2)[focal] == 0) == (ref is not None))
+        assert np.all(((cn.cell_hap1 + cn.cell_hap2)[focal] == 0) == (ref is not None))
+
+    # Tetraploid baseline with post-WGD changes, including a retained one-copy interval.
+    gt_A[:, :6] = gt_B[:, :6] = 1
+    gt_A[:, 6:] = gt_B[:, 6:] = 2
+    gt_A[60:84, 6:] = 3
+    gt_B[84:100, 6:] = 1
+    retained = slice(100, 108)
+    gt_A[retained, 6:], gt_B[retained, 6:] = 1, 0
+    gt_A[108:116, 6:] = gt_B[108:116, 6:] = 3
+    raw = 13 * (gt_A + gt_B)
+    cn = _call_with_known_clones(
+        bin_df, raw, 3 * gt_A, 3 * gt_B, clone_int, reference, [0, 60, 84, 100, 108, 116, n_bins],
+    )
+    assert cn.clone_ploidy["clone1"] == pytest.approx(4.0, abs=0.05)
+    assert np.all(cn.clone_hap1[retained, 1] == 1)
+    assert np.all(cn.clone_hap2[retained, 1] == 0)
+    events = classify_hccna_events(
+        cn.cell_hap1, cn.cell_hap2, cn.clone_hap1, cn.clone_hap2,
+        [f"cell{i}" for i in range(clone_int.size)], clone_names, clone_int, cn.clone_ploidy_ambiguous,
+        3 * gt_A, 3 * gt_B, CNASeekPipeline.compute_rdr_from_counts(raw, reference), np.ones(n_bins),
+        bin_df, cfg, callable_mask=cn.callable_mask,
+    ).clone_segments_df
+    retained_events = events.loc[(events["clone"] == "clone1") & (events["Start"] == 10_000_001)]
+    assert retained_events["filtered_type"].tolist() == ["CNL_LOH"]
+
+    # Three cells at ~0.01x with a correlated two-bin dip. E1 = 42 pooled reads.
+    # Two to five residual reads meet the depletion ratio but must fail the NB LLR.
+    dip = slice(80, 82)
+    clone_int = np.repeat([0, 1], 3)
+    raw = np.full((n_bins, clone_int.size), 14)
+    snp = np.ones_like(raw)
+    snp[dip, 3:] = 0
+    for observed in (0, *range(2, 9)):
+        per_cell = np.full(6, observed // 6, dtype=int)
+        per_cell[:observed % 6] += 1
+        raw[dip, 3:] = per_cell.reshape(2, 3)
+        cn = _call_with_known_clones(bin_df, raw, snp, snp, clone_int, reference, [0, n_bins])
+        assert np.all(((cn.clone_hap1 + cn.clone_hap2)[dip, 1] == 0) == (observed == 0))
+        assert np.all(((cn.cell_hap1 + cn.cell_hap2)[dip, 3:] == 0) == (observed == 0))
+
+
+def test_callable_bin_mask_and_unmappable_annotation(chr21_22_bins):
+    clone_names = ["normal", "tumor"]
+    clone_int = np.array([0, 1])
+    cfg = get_preset_config()
+    rdr = np.array([[1, 1], [0.3, 0], [0.3, 0], [1, 0.5], [0, 0.5], [0, 0]])
+    raw = np.array([[100, 100], [10, 0], [100, 0], [100, 50], [0, 50], [0, 0]])
+    ref = np.array([100, 100, 10, 0, 0, 25])
+    with_normals = compute_callable_bin_mask(
+        rdr, raw, ref, clone_int, clone_names, {"normal": True}, cfg,
+    )
+    without_normals = compute_callable_bin_mask(
+        rdr, raw, ref, clone_int, clone_names, {}, cfg,
+    )
+    np.testing.assert_array_equal(with_normals, [True, False, True, False, False, False])
+    np.testing.assert_array_equal(without_normals, [True, True, False, True, True, True])
+
+    haps = np.array([[1, 1], [1, 1], [1, 0], [1, 0], [1, 0], [1, 1]])
+    snp = np.zeros_like(haps)
+    events = classify_hccna_events(
+        haps, haps, haps, haps, clone_names, clone_names, clone_int, {},
+        snp, snp, rdr, np.ones(len(rdr)), chr21_22_bins.iloc[:len(rdr)], cfg,
+        callable_mask=with_normals,
+    ).clone_segments_df
+    assert events[["raw_type", "filtered_type", "qc_flag"]].to_records(index=False).tolist() == [
+        ("DEL", "UNMAPPABLE", "UNMAPPABLE"),
+    ]
+
+
+def test_m3_unmappable_segments_inherit_only_within_chromosome(chr21_22_bins):
+    chr22_start = np.flatnonzero(chr21_22_bins["chrom"].to_numpy() == "chr22")[0]
+    bin_df = chr21_22_bins.iloc[np.r_[0:12, chr22_start:chr22_start + 4]]
+    segments = [
+        Segment("chr21", 0, 3), Segment("chr21", 3, 7),
+        Segment("chr21", 7, 12), Segment("chr22", 12, 16),
+    ]
+    expected_callable = np.zeros((16, 1), dtype=bool)
+    expected_callable[[0, 1, 2, 11]] = True
+    cn = call_copy_numbers_m3(
+        1.5 * expected_callable, 20 * expected_callable, 10 * expected_callable, 30 * expected_callable,
+        segments, np.array(["normal"]), np.array([0]), ["normal"], np.array([True]),
+        {"normal": True}, bin_df, get_preset_config(),
+    )
+    np.testing.assert_array_equal(cn.callable_mask, expected_callable[:, 0])
+    np.testing.assert_array_equal(cn.clone_hap1[:, 0], [2] * 12 + [1] * 4)
+    assert np.all(cn.clone_hap2 == 1)
+    np.testing.assert_array_equal(cn.cell_hap1, cn.clone_hap1)
+    np.testing.assert_array_equal(cn.cell_hap2, cn.clone_hap2)
+
+
+def test_rdr_only_homdels_require_flanking_contrast_and_snp_depletion():
+    cfg = get_preset_config()
+    chroms = np.repeat(["chr21", "chr22"], 12)
+    rdr = np.ones(len(chroms))
+    snp = np.full(len(chroms), 10)
+    rdr[2:5] = 0
+    rdr[6:8] = 0
+    rdr[10:14] = 0
+    rdr[16:19] = 0
+    rdr[20:] = 0
+    snp[rdr == 0] = 0
+    snp[16:19] = 2
+    callable_mask = np.ones(len(chroms), dtype=bool)
+    callable_mask[19] = False
+    deleted = refine_clonal_homdels(rdr, snp, np.zeros_like(snp), None, 2.0, chroms, callable_mask, cfg)
+    np.testing.assert_array_equal(np.flatnonzero(deleted), [2, 3, 4])

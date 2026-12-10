@@ -69,6 +69,14 @@ class CNASeekConfig:
     small_event_bp: int = 3_000_000      # < 3 Mb -> focal
     mid_event_bp: int = 10_000_000       # 3-10 Mb -> medium, > 10 Mb -> broad
 
+    # --- M2 focal homozygous deletions, refined after ploidy inference ---
+    detect_clonal_homdel: bool = True
+    homdel_rdr_thresh: float = 0.15
+    homdel_min_bins: int = 2
+    homdel_normal_min_rdr: float = 0.40
+    homdel_min_expected_1copy_reads: float = 25.0
+    homdel_min_nb_llr: float = 8.0
+
 
 def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
     """Return a CNASeekConfig corresponding to a named ablation stage."""
@@ -81,6 +89,7 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             allow_k1=False,
             use_pelt_segmentation=False,
             scan_cell_private=False,
+            detect_clonal_homdel=False,
             use_joint_ploidy=False,
             filter_events=False,
         )
@@ -93,6 +102,7 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             allow_k1=True,
             use_pelt_segmentation=False,
             scan_cell_private=False,
+            detect_clonal_homdel=False,
             use_joint_ploidy=False,
             filter_events=False,
         )
@@ -105,6 +115,7 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             allow_k1=True,
             use_pelt_segmentation=True,
             scan_cell_private=True,
+            detect_clonal_homdel=True,
             use_joint_ploidy=False,
             filter_events=False,
         )
@@ -117,6 +128,7 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             allow_k1=True,
             use_pelt_segmentation=True,
             scan_cell_private=True,
+            detect_clonal_homdel=True,
             use_joint_ploidy=True,
             filter_events=False,
         )
@@ -129,6 +141,7 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             allow_k1=True,
             use_pelt_segmentation=True,
             scan_cell_private=True,
+            detect_clonal_homdel=True,
             use_joint_ploidy=True,
             filter_events=True,
         )

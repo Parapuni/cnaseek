@@ -1,7 +1,7 @@
 """Haplotype-specific integer copy number inference (V0 peak rounding & M3 joint ploidy + M2b private scan)."""
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
@@ -21,6 +21,143 @@ class CopyNumberOutput:
     clone_ploidy: Dict[str, float]     # Inferred mean ploidy per clone
     clone_beta: Dict[str, float]       # Single-copy dosage scale beta_g = 1 / ploidy_g
     clone_ploidy_ambiguous: Dict[str, bool]
+    callable_mask: Optional[np.ndarray] = None  # (n_bins,) bool array
+
+
+def _quarter_positive_median(counts: np.ndarray) -> float:
+    positive = counts[counts > 0]
+    return 0.25 * float(np.median(positive)) if positive.size else np.inf
+
+
+def compute_callable_bin_mask(
+    rdr: np.ndarray,
+    raw_counts: Optional[np.ndarray],
+    normal_ref_counts: Optional[np.ndarray],
+    clone_int: np.ndarray,
+    unique_clones: List[str],
+    normal_clones: Dict[str, bool],
+    cfg: CNASeekConfig,
+) -> np.ndarray:
+    """Identify bins with depth support from normal cells, a reference, or a tumor clone."""
+    normal_groups = np.array([normal_clones.get(name, False) for name in unique_clones], dtype=bool)
+    normal_members = normal_groups[clone_int]
+    min_rdr = cfg.homdel_normal_min_rdr
+    if np.any(normal_members):
+        low_normal_depth = rdr[:, normal_members].mean(axis=1) < min_rdr
+        if raw_counts is not None:
+            normal_raw = raw_counts[:, normal_members].mean(axis=1)
+            low_normal_depth &= normal_raw < _quarter_positive_median(normal_raw)
+        callable_mask = ~low_normal_depth
+        if normal_ref_counts is not None:
+            callable_mask &= normal_ref_counts > 0
+        return callable_mask
+
+    callable_mask = np.zeros(rdr.shape[0], dtype=bool)
+    if normal_ref_counts is not None:
+        callable_mask |= (
+            (normal_ref_counts > 0) & (normal_ref_counts >= _quarter_positive_median(normal_ref_counts))
+        )
+    for g in range(len(unique_clones)):
+        members = clone_int == g
+        if np.any(members):
+            callable_mask |= rdr[:, members].mean(axis=1) >= min_rdr
+    return callable_mask
+
+
+def refine_clonal_homdels(
+    c_rdr: np.ndarray,
+    c_A: np.ndarray,
+    c_B: np.ndarray,
+    c_raw: Optional[np.ndarray],
+    ploidy: float,
+    chroms: np.ndarray,
+    callable_mask: np.ndarray,
+    cfg: CNASeekConfig,
+) -> np.ndarray:
+    """Return validated homozygous-deletion bins for one clone at its fixed ploidy."""
+    ploidy = max(1.0, ploidy)
+    rdr_threshold = min(cfg.homdel_rdr_thresh, 0.35 / ploidy)
+    min_bins = 1 if cfg.bin_size > 250_000 else max(2, cfg.homdel_min_bins)
+    if c_raw is None:
+        min_bins = max(min_bins, 3)
+    candidates = callable_mask & (c_rdr <= rdr_threshold)
+    validated = np.zeros_like(callable_mask)
+    if not np.any(candidates):
+        return validated
+
+    snp_counts = c_A + c_B
+    one_copy_reads_per_bin = 0.0 if c_raw is None else float(np.median(c_raw[callable_mask])) / ploidy
+    chrom_breaks = np.flatnonzero(chroms[1:] != chroms[:-1]) + 1
+    chrom_edges = np.r_[0, chrom_breaks, len(c_rdr)]
+    for lo, hi in zip(chrom_edges[:-1], chrom_edges[1:]):
+        run_edges = lo + np.flatnonzero(np.diff(np.r_[False, candidates[lo:hi], False]))
+        if not run_edges.size:
+            continue
+        median_snp_reads = float(np.median(snp_counts[lo:hi]))
+        for s, e in zip(run_edges[::2], run_edges[1::2]):
+            length = e - s
+            if length < min_bins:
+                continue
+            obs_snp = float(snp_counts[s:e].sum())
+            if median_snp_reads > 0 and obs_snp > max(3.0, 0.18 * length * median_snp_reads / ploidy):
+                continue
+
+            if c_raw is None:
+                if float(c_rdr[s:e].mean()) > 0.5 * rdr_threshold:
+                    continue
+                flanks = [b for b in (s - 1, e) if lo <= b < hi and callable_mask[b]]
+                if not flanks or float(c_rdr[flanks].min()) < 0.5 / ploidy:
+                    continue
+            else:
+                expected = length * one_copy_reads_per_bin
+                observed = float(c_raw[s:e].sum())
+                if expected <= 0 or expected < cfg.homdel_min_expected_1copy_reads or observed > 0.12 * expected:
+                    continue
+                mu0 = max(0.25, 0.015 * expected)
+                dispersion = 3.0 * length / (1.0 + 0.35 * min(length - 1, 8))
+                # The terms in the NB log likelihood depending only on observed reads and dispersion cancel.
+                log_ratio = np.log1p(expected / dispersion) - np.log1p(mu0 / dispersion)
+                llr = (dispersion + observed) * log_ratio + observed * np.log(mu0 / expected)
+                if llr < cfg.homdel_min_nb_llr:
+                    continue
+            validated[s:e] = True
+    return validated
+
+
+def _callable_segment_bins(segments: List[Segment], callable_mask: np.ndarray) -> List[np.ndarray]:
+    return [
+        seg.start_bin + np.flatnonzero(callable_mask[seg.start_bin:seg.end_bin])
+        for seg in segments
+    ]
+
+
+def _write_segment_states(
+    segments: List[Segment],
+    callable_mask: np.ndarray,
+    seg_len: np.ndarray,
+    seg_a: np.ndarray,
+    seg_b: np.ndarray,
+    out_a: np.ndarray,
+    out_b: np.ndarray,
+) -> None:
+    has_callable = seg_len > 0
+    nonzero = (seg_a + seg_b) > 0
+    flank_indices = np.flatnonzero(has_callable & nonzero)
+    for i, seg in enumerate(segments):
+        s, e = seg.start_bin, seg.end_bin
+        out_a[s:e], out_b[s:e] = seg_a[i], seg_b[i]
+        if has_callable[i] and (nonzero[i] or seg_len[i] == e - s):
+            continue
+
+        # Uncallable bins can inherit a flanking state with positive copy number on the same chromosome.
+        flank = min(
+            (j for j in flank_indices if segments[j].chrom == seg.chrom),
+            key=lambda j: max(s - segments[j].end_bin, segments[j].start_bin - e),
+            default=None,
+        )
+        missing = s + np.flatnonzero(~callable_mask[s:e])
+        out_a[missing] = 1 if flank is None else seg_a[flank]
+        out_b[missing] = 1 if flank is None else seg_b[flank]
 
 
 def _estimate_beta_v0(dosages: np.ndarray, mode: str = "leftmost") -> float:
@@ -54,6 +191,22 @@ def _estimate_beta_v0(dosages: np.ndarray, mode: str = "leftmost") -> float:
     return float(np.clip(centers[best_p], 0.20, 1.0))
 
 
+def _round_v0_segment_states(
+    phi1: np.ndarray,
+    phi2: np.ndarray,
+    beta: float,
+    seg_bins: List[np.ndarray],
+    max_cn: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    a = np.zeros(len(seg_bins), dtype=int)
+    b = np.zeros(len(seg_bins), dtype=int)
+    for i, bins in enumerate(seg_bins):
+        if bins.size:
+            a[i] = int(np.clip(np.round(phi1[bins].mean() / beta), 0, max_cn))
+            b[i] = int(np.clip(np.round(phi2[bins].mean() / beta), 0, max_cn))
+    return a, b
+
+
 def call_copy_numbers_v0(
     phi1: np.ndarray,
     phi2: np.ndarray,
@@ -64,6 +217,7 @@ def call_copy_numbers_v0(
     normal_cells: np.ndarray,
     normal_clones: Dict[str, bool],
     cfg: CNASeekConfig,
+    callable_mask: Optional[np.ndarray] = None,
 ) -> CopyNumberOutput:
     """
     Original CNASeek Step 7b-c (Eq. 17-18):
@@ -72,6 +226,9 @@ def call_copy_numbers_v0(
     """
     n_bins, n_cells = phi1.shape
     n_clones = len(unique_clones)
+    callable_bins = np.ones(n_bins, dtype=bool) if callable_mask is None else callable_mask
+    seg_bins = _callable_segment_bins(segments, callable_bins)
+    seg_len = np.array([bins.size for bins in seg_bins])
 
     clone_hap1 = np.ones((n_bins, n_clones), dtype=int)
     clone_hap2 = np.ones((n_bins, n_clones), dtype=int)
@@ -86,17 +243,14 @@ def call_copy_numbers_v0(
         if normal_clones.get(cname, False):
             beta = 0.5
         else:
-            beta = _estimate_beta_v0(np.concatenate([c_phi1, c_phi2]), mode=cfg.v0_peak_mode)
+            dosages = np.concatenate([c_phi1[callable_bins], c_phi2[callable_bins]])
+            beta = _estimate_beta_v0(dosages, mode=cfg.v0_peak_mode)
         clone_beta[cname] = beta
         clone_ploidy[cname] = 1.0 / beta
         clone_ambig[cname] = False
 
-        for seg in segments:
-            s, e = seg.start_bin, seg.end_bin
-            a = int(np.clip(np.round(np.mean(c_phi1[s:e]) / beta), 0, cfg.max_cn))
-            b = int(np.clip(np.round(np.mean(c_phi2[s:e]) / beta), 0, cfg.max_cn))
-            clone_hap1[s:e, g] = a
-            clone_hap2[s:e, g] = b
+        a, b = _round_v0_segment_states(c_phi1, c_phi2, beta, seg_bins, cfg.max_cn)
+        _write_segment_states(segments, callable_bins, seg_len, a, b, clone_hap1[:, g], clone_hap2[:, g])
 
     cell_hap1 = np.ones((n_bins, n_cells), dtype=int)
     cell_hap2 = np.ones((n_bins, n_cells), dtype=int)
@@ -109,13 +263,10 @@ def call_copy_numbers_v0(
             # When M1 clone pooling is active, use clone-level baseline beta_g rather than noisy single-cell histogram
             beta_c = clone_beta[cname]
         else:
-            beta_c = _estimate_beta_v0(np.concatenate([phi1[:, c], phi2[:, c]]), mode=cfg.v0_peak_mode)
-        for seg in segments:
-            s, e = seg.start_bin, seg.end_bin
-            a = int(np.clip(np.round(np.mean(phi1[s:e, c]) / beta_c), 0, cfg.max_cn))
-            b = int(np.clip(np.round(np.mean(phi2[s:e, c]) / beta_c), 0, cfg.max_cn))
-            cell_hap1[s:e, c] = a
-            cell_hap2[s:e, c] = b
+            dosages = np.concatenate([phi1[callable_bins, c], phi2[callable_bins, c]])
+            beta_c = _estimate_beta_v0(dosages, mode=cfg.v0_peak_mode)
+        a, b = _round_v0_segment_states(phi1[:, c], phi2[:, c], beta_c, seg_bins, cfg.max_cn)
+        _write_segment_states(segments, callable_bins, seg_len, a, b, cell_hap1[:, c], cell_hap2[:, c])
 
     return CopyNumberOutput(
         cell_hap1=cell_hap1,
@@ -125,6 +276,7 @@ def call_copy_numbers_v0(
         clone_ploidy=clone_ploidy,
         clone_beta=clone_beta,
         clone_ploidy_ambiguous=clone_ambig,
+        callable_mask=callable_mask,
     )
 
 
@@ -279,6 +431,7 @@ def _scan_cell_private_cnas(
     bin_df: pd.DataFrame,
     state_table: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     cfg: CNASeekConfig,
+    callable_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     M2b High-Threshold Single-Cell Residual Scan for Cell-Private CNAs:
@@ -306,6 +459,10 @@ def _scan_cell_private_cnas(
     for lag in (1, 5, 12):
         if len(res_rdr) > lag + 5:
             dl = res_rdr[lag:] - res_rdr[:-lag]
+            if callable_mask is not None:
+                dl = dl[callable_mask[lag:] & callable_mask[:-lag]]
+            if not dl.size:
+                continue
             mad_l = float(np.median(np.abs(dl - np.median(dl)))) * 1.4826 / np.sqrt(2.0)
             var_lags.append(mad_l ** 2)
     raw_var = max(var_lags + [0.04])
@@ -319,6 +476,10 @@ def _scan_cell_private_cnas(
 
     X_res = np.column_stack([res_rdr, res_baf])
     W_res = np.column_stack([np.full(n_bins, 1.0 / var_r), N_cell / 0.25])
+    if callable_mask is not None:
+        res_rdr[~callable_mask] = 0.0
+        N_cell[~callable_mask] = 0
+        W_res[~callable_mask] = 0.0
 
     chroms = bin_df["chrom"].to_numpy()
     w_min = max(2, cfg.private_min_bins)
@@ -350,22 +511,28 @@ def _scan_cell_private_cnas(
             for s_rel, e_rel in cand_segs:
                 s, e = i + s_rel, i + e_rel
                 L = e - s
+                bins = slice(s, e)
+                if callable_mask is not None:
+                    bins = s + np.flatnonzero(callable_mask[s:e])
+                    if 2 * bins.size < L:
+                        continue
+                    L = bins.size
                 if L < cfg.private_min_bins:
                     continue
                 # Quick filter: skip segments whose mean RDR & BAF residuals are tiny
-                mean_dr = float(np.mean(res_rdr[s:e]))
-                tot_n = float(np.sum(N_cell[s:e]))
+                mean_dr = float(np.mean(res_rdr[bins]))
+                tot_n = float(np.sum(N_cell[bins]))
                 if abs(mean_dr) * ploidy < 0.55 and tot_n < 6:
                     continue
 
                 # Evaluate joint log-likelihood of all integer states vs clone mode state on [s, e)
-                c_a = int(np.bincount(clone_a[s:e]).argmax())
-                c_b = int(np.bincount(clone_b[s:e]).argmax())
+                c_a = int(np.bincount(clone_a[bins]).argmax())
+                c_b = int(np.bincount(clone_b[bins]).argmax())
                 # Account for mild spatial autocorrelation in single-cell read counts
                 eff_L = L / (1.0 + 0.15 * min(L, 15))
-                mean_x = float(np.mean(cell_rdr[s:e]))
-                sum_A = float(np.sum(cell_A[s:e])) * 0.75
-                sum_B = float(np.sum(cell_B[s:e])) * 0.75
+                mean_x = float(np.mean(cell_rdr[bins]))
+                sum_A = float(np.sum(cell_A[bins])) * 0.75
+                sum_B = float(np.sum(cell_B[bins])) * 0.75
 
                 ll_r_all = -0.5 * eff_L * ((mean_x - t_vec / ploidy) ** 2) / var_r
                 ll_b_all = sum_A * log_1mp + sum_B * log_p
@@ -381,8 +548,8 @@ def _scan_cell_private_cnas(
                 # Require strict BIC gain over parent clone state to prevent false fragmentation
                 req_gain = cfg.private_bic_penalty + 1.5 * np.log(max(10.0, float(m)))
                 if (ll_best - ll_base) >= req_gain and (a_vec[best_st] != c_a or b_vec[best_st] != c_b):
-                    out_a[s:e] = int(a_vec[best_st])
-                    out_b[s:e] = int(b_vec[best_st])
+                    out_a[bins] = int(a_vec[best_st])
+                    out_b[bins] = int(b_vec[best_st])
         i = j
 
     return out_a, out_b
@@ -392,7 +559,7 @@ def call_copy_numbers_m3(
     rdr: np.ndarray,
     bin_A: np.ndarray,
     bin_B: np.ndarray,
-    raw_counts: np.ndarray,
+    raw_counts: Optional[np.ndarray],
     segments: List[Segment],
     clone_ids: np.ndarray,
     clone_int: np.ndarray,
@@ -401,6 +568,7 @@ def call_copy_numbers_m3(
     normal_clones: Dict[str, bool],
     bin_df: pd.DataFrame,
     cfg: CNASeekConfig,
+    normal_ref_counts: Optional[np.ndarray] = None,
 ) -> CopyNumberOutput:
     """
     M3 Joint Ploidy & Integer Copy Number Caller (+ optional M2b Single-Cell Private Scan):
@@ -414,6 +582,15 @@ def call_copy_numbers_m3(
     n_clones = len(unique_clones)
     n_segs = len(segments)
     state_table = _build_state_table(cfg.max_cn)
+    callable_mask = compute_callable_bin_mask(
+        rdr, raw_counts, normal_ref_counts, clone_int, unique_clones, normal_clones, cfg
+    )
+    seg_bins = _callable_segment_bins(segments, callable_mask)
+    seg_len = np.array([bins.size for bins in seg_bins])
+    has_callable = seg_len > 0
+    callable_segments = [bins for bins in seg_bins if bins.size]
+    chroms = bin_df["chrom"].to_numpy()
+    private_mask = None if callable_mask.all() else callable_mask
 
     clone_hap1 = np.ones((n_bins, n_clones), dtype=int)
     clone_hap2 = np.ones((n_bins, n_clones), dtype=int)
@@ -435,47 +612,49 @@ def call_copy_numbers_m3(
         var_lags = []
         for lag in (1, 5, 15):
             if len(c_rdr) > lag + 5:
-                dl = c_rdr[lag:] - c_rdr[:-lag]
+                valid = callable_mask[lag:] & callable_mask[:-lag]
+                dl = (c_rdr[lag:] - c_rdr[:-lag])[valid]
+                if not dl.size:
+                    continue
                 mad_l = float(np.median(np.abs(dl - np.median(dl)))) * 1.4826 / np.sqrt(2.0)
                 var_lags.append(mad_l)
         sigma_rdr = max(var_lags + [0.06])
 
-        seg_rdr = np.empty(n_segs, dtype=float)
-        seg_A = np.empty(n_segs, dtype=float)
-        seg_B = np.empty(n_segs, dtype=float)
-        seg_len = np.empty(n_segs, dtype=float)
-        for s_i, seg in enumerate(segments):
-            s, e = seg.start_bin, seg.end_bin
-            seg_rdr[s_i] = float(np.mean(c_rdr[s:e]))
-            seg_A[s_i] = float(np.sum(c_A[s:e]))
-            seg_B[s_i] = float(np.sum(c_B[s:e]))
-            seg_len[s_i] = float(e - s)
+        seg_rdr = np.array([c_rdr[bins].mean() for bins in callable_segments])
+        seg_A = np.array([c_A[bins].sum() for bins in callable_segments])
+        seg_B = np.array([c_B[bins].sum() for bins in callable_segments])
 
         raw_ratio = 0.0
         if raw_counts is not None and norm_lib_mean > 0:
             raw_ratio = float(np.mean(np.sum(raw_counts[:, mask], axis=0))) / norm_lib_mean
 
         is_norm = normal_clones.get(cname, False)
-        seg_a, seg_b, P_best, ambig = _infer_clone_joint_ploidy_and_cn(
-            seg_rdr=seg_rdr,
-            seg_A=seg_A,
-            seg_B=seg_B,
-            seg_len=seg_len,
-            sigma_rdr=sigma_rdr,
-            is_normal=is_norm,
-            raw_lib_ratio=raw_ratio,
-            cfg=cfg,
-            state_table=state_table,
-        )
+        seg_a = np.zeros(n_segs, dtype=int)
+        seg_b = np.zeros(n_segs, dtype=int)
+        P_best, ambig = 2.0, False
+        if callable_segments:
+            seg_a[has_callable], seg_b[has_callable], P_best, ambig = _infer_clone_joint_ploidy_and_cn(
+                seg_rdr=seg_rdr,
+                seg_A=seg_A,
+                seg_B=seg_B,
+                seg_len=seg_len[has_callable],
+                sigma_rdr=sigma_rdr,
+                is_normal=is_norm,
+                raw_lib_ratio=raw_ratio,
+                cfg=cfg,
+                state_table=state_table,
+            )
 
         clone_ploidy[cname] = P_best
         clone_beta[cname] = 1.0 / P_best
         clone_ambig[cname] = ambig
 
-        for s_i, seg in enumerate(segments):
-            s, e = seg.start_bin, seg.end_bin
-            clone_hap1[s:e, g] = int(seg_a[s_i])
-            clone_hap2[s:e, g] = int(seg_b[s_i])
+        _write_segment_states(segments, callable_mask, seg_len, seg_a, seg_b, clone_hap1[:, g], clone_hap2[:, g])
+        if cfg.detect_clonal_homdel and not is_norm:
+            c_raw = raw_counts[:, mask].sum(axis=1) if raw_counts is not None else None
+            deleted = refine_clonal_homdels(c_rdr, c_A, c_B, c_raw, P_best, chroms, callable_mask, cfg)
+            clone_hap1[deleted, g] = 0
+            clone_hap2[deleted, g] = 0
 
     # Assign cell profiles: start from parent clone, then run M2b private scan if enabled
     cell_hap1 = np.empty((n_bins, n_cells), dtype=int)
@@ -497,6 +676,7 @@ def call_copy_numbers_m3(
                 bin_df=bin_df,
                 state_table=state_table,
                 cfg=cfg,
+                callable_mask=private_mask,
             )
             cell_hap1[:, c] = pa
             cell_hap2[:, c] = pb
@@ -512,4 +692,5 @@ def call_copy_numbers_m3(
         clone_ploidy=clone_ploidy,
         clone_beta=clone_beta,
         clone_ploidy_ambiguous=clone_ambig,
+        callable_mask=callable_mask,
     )

@@ -10,7 +10,13 @@ import pandas as pd
 from .binning import AdaptiveWindowSet, build_adaptive_windows, parse_regions
 from .classifier import ClassificationOutput, classify_hccna_events
 from .clustering import ClusteringOutput, cluster_cells_m1, cluster_cells_v0
-from .cn_caller import CopyNumberOutput, call_copy_numbers_m3, call_copy_numbers_v0
+from .cn_caller import (
+    CopyNumberOutput,
+    call_copy_numbers_m3,
+    call_copy_numbers_v0,
+    compute_callable_bin_mask,
+    refine_clonal_homdels,
+)
 from .config import CNASeekConfig, get_preset_config
 from .phasing import (
     PhasingOutput,
@@ -279,8 +285,20 @@ class CNASeekPipeline:
                 normal_clones=clustering_out.normal_clones,
                 bin_df=bin_df,
                 cfg=cfg,
+                normal_ref_counts=data.normal_ref_counts,
             )
         else:
+            callable_mask = None
+            if cfg.detect_clonal_homdel:
+                callable_mask = compute_callable_bin_mask(
+                    data.rdr,
+                    data.raw_counts,
+                    data.normal_ref_counts,
+                    clustering_out.clone_int,
+                    clustering_out.unique_clones,
+                    clustering_out.normal_clones,
+                    cfg,
+                )
             cn_out = call_copy_numbers_v0(
                 phi1=phasing_out.phi1,
                 phi2=phasing_out.phi2,
@@ -291,7 +309,30 @@ class CNASeekPipeline:
                 normal_cells=clustering_out.normal_cells,
                 normal_clones=clustering_out.normal_clones,
                 cfg=cfg,
+                callable_mask=callable_mask,
             )
+            if callable_mask is not None:
+                chroms = bin_df["chrom"].to_numpy()
+                for g, cname in enumerate(clustering_out.unique_clones):
+                    if clustering_out.normal_clones.get(cname, False):
+                        continue
+                    members = clustering_out.clone_int == g
+                    c_raw = data.raw_counts[:, members].sum(axis=1) if data.raw_counts is not None else None
+                    deleted = refine_clonal_homdels(
+                        data.rdr[:, members].mean(axis=1),
+                        phasing_out.bin_A[:, members].sum(axis=1),
+                        phasing_out.bin_B[:, members].sum(axis=1),
+                        c_raw,
+                        cn_out.clone_ploidy[cname],
+                        chroms,
+                        callable_mask,
+                        cfg,
+                    )
+                    cn_out.clone_hap1[deleted, g] = 0
+                    cn_out.clone_hap2[deleted, g] = 0
+                    cn_out.cell_hap1[np.ix_(deleted, members)] = 0
+                    cn_out.cell_hap2[np.ix_(deleted, members)] = 0
+
             # If +M1+M2 is active (scan_cell_private=True while use_joint_ploidy=False),
             # run M2b private scan on top of V0 clone ploidies so M2 vs M3 ablation is cleanly isolated!
             if cfg.scan_cell_private:
@@ -312,6 +353,7 @@ class CNASeekPipeline:
                             bin_df=bin_df,
                             state_table=st_tab,
                             cfg=cfg,
+                            callable_mask=cn_out.callable_mask,
                         )
                         cn_out.cell_hap1[:, c] = pa
                         cn_out.cell_hap2[:, c] = pb
@@ -332,6 +374,7 @@ class CNASeekPipeline:
             phase_conf=phasing_out.phase_conf,
             bin_df=bin_df,
             cfg=cfg,
+            callable_mask=cn_out.callable_mask,
         )
 
         elapsed = time.perf_counter() - t0
