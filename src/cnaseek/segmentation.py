@@ -5,6 +5,7 @@ from typing import List, Tuple
 import numpy as np
 import pandas as pd
 
+from ._parallel import effective_workers, limit_worker_threads, run_bounded_pool
 from .config import CNASeekConfig
 
 
@@ -15,6 +16,13 @@ class Segment:
     chrom: str
     start_bin: int   # 0-based inclusive index into global bin_df
     end_bin: int     # 0-based exclusive index into global bin_df
+
+
+def _chromosome_spans(chroms: np.ndarray) -> List[Tuple[int, int]]:
+    if not chroms.size:
+        return []
+    ends = (np.flatnonzero(chroms[1:] != chroms[:-1]) + 1).tolist()
+    return list(zip([0, *ends], [*ends, len(chroms)]))
 
 
 def segment_genome_v0(
@@ -217,6 +225,11 @@ def _pelt_weighted_multichannel(
     return segs
 
 
+def _segment_chromosome(task) -> List[Tuple[int, int]]:
+    *_, values, weights, penalty, min_len = task
+    return _pelt_weighted_multichannel(values, weights, penalty, min_len)
+
+
 def segment_genome_m2(
     rdr: np.ndarray,
     bin_A: np.ndarray,
@@ -291,25 +304,24 @@ def segment_genome_m2(
     # Count active tumor clones to scale BIC degrees of freedom cleanly
     n_active = max(1, int(np.sum(~normal_clones_mask)))
     chroms = bin_df["chrom"].to_numpy()
-    segments: List[Segment] = []
-
-    i = 0
-    while i < n_bins:
-        ch = chroms[i]
-        j = i
-        while j < n_bins and chroms[j] == ch:
-            j += 1
-        m = j - i
-
+    tasks = []
+    min_len = 2 if cfg.bin_size <= 250_000 else 1
+    for ordinal, (i, j) in enumerate(_chromosome_spans(chroms)):
         # Dimensionless BIC penalty per breakpoint across active channels
-        pen = cfg.seg_penalty_scale * (2.0 * n_active + 1.5) * np.log(max(10.0, float(m)))
-        min_len = 2 if cfg.bin_size <= 250_000 else 1
+        pen = cfg.seg_penalty_scale * (2.0 * n_active + 1.5) * np.log(max(10.0, float(j - i)))
+        tasks.append((ordinal, chroms[i], i, j, X_all[i:j], W_all[i:j], pen, min_len))
 
-        local_segs = _pelt_weighted_multichannel(
-            X_all[i:j], W_all[i:j], penalty=pen, min_seg_len=min_len
-        )
-        for s_rel, e_rel in local_segs:
-            segments.append(Segment(chrom=ch, start_bin=i + s_rel, end_bin=i + e_rel))
-        i = j
+    workers = effective_workers(cfg.n_jobs, len(tasks))
+    if workers <= 1:
+        by_chromosome = [_segment_chromosome(task) for task in tasks]
+    else:
+        by_chromosome = [[] for _ in tasks]
+        for ordinal, spans in run_bounded_pool(
+            "M2 segmentation", tasks, _segment_chromosome, max_workers=workers, initializer=limit_worker_threads,
+        ):
+            by_chromosome[ordinal] = spans
 
+    segments = []
+    for (_, chrom, start, *_rest), spans in zip(tasks, by_chromosome):
+        segments.extend(Segment(chrom, start + left, start + right) for left, right in spans)
     return segments

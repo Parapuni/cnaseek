@@ -39,12 +39,11 @@ Submit this script with `sbatch` from the checkout. Set `CNASEEK_REPO` to run fr
 set -euo pipefail
 cd "${CNASEEK_REPO:-$SLURM_SUBMIT_DIR}"
 source .venv/bin/activate
-export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
-export OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"
-export MKL_NUM_THREADS="$SLURM_CPUS_PER_TASK"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 run="output/hcdsim-${SLURM_JOB_ID}"
 cnaseek call \
+  --threads "$SLURM_CPUS_PER_TASK" \
   --bam-dir data/hcdsim/bams \
   --phased-vcf data/hcdsim/phased.vcf.gz \
   --normal-cells data/hcdsim/diploid_cells.txt \
@@ -69,12 +68,11 @@ Use a coordinate-sorted BAM with string cell tags and a phased germline VCF for 
 set -euo pipefail
 cd "${CNASEEK_REPO:-$SLURM_SUBMIT_DIR}"
 source .venv/bin/activate
-export OMP_NUM_THREADS="$SLURM_CPUS_PER_TASK"
-export OPENBLAS_NUM_THREADS="$SLURM_CPUS_PER_TASK"
-export MKL_NUM_THREADS="$SLURM_CPUS_PER_TASK"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 run="output/barcoded-${SLURM_JOB_ID}"
 cnaseek call \
+  --threads "$SLURM_CPUS_PER_TASK" \
   --barcoded-bam data/tumor.bam --barcode-tag CB \
   --cell-barcodes data/barcodes.txt \
   --phased-vcf data/donor.phased.vcf.gz --vcf-sample donor \
@@ -91,4 +89,19 @@ The count pass streams the alignments once and adds one depth count to the bin c
 
 Estimate the dense extraction matrices at `8 × cells × (2 × RDR bins + 2 × allele blocks)` bytes, plus small per-bin and per-block metadata. The 100 kb bins and 50 kb tiles over all hg38 autosomes give roughly 29,000 bins and 58,000 tiles before phase-set splits. The four matrices alone take about 1.3 GiB for 1,000 cells or 13 GiB for 10,000 cells. Phase-set splits add rows. SNP indexing, active mate observations, RDR normalization, calling, and exports can raise peak memory beyond this estimate. Saved TSVs also require disk space and temporary staging alongside existing files on overwrite.
 
-Use the chromosome subset, barcode whitelist, or discovery threshold to size a pilot run. Measure peak resident memory through Slurm accounting, for example `sacct -j JOBID --format=JobID,State,Elapsed,MaxRSS`, and adjust `--mem` and `--time` for the full dataset. Use the saved matrices with `cnaseek call --matrix-dir ...` to rerun calling presets without re-reading alignments.
+Use the chromosome subset, barcode whitelist, or discovery threshold to size a pilot run. `peak_memory_mb` in `run_metadata.json` measures the peak allocations traced by Python `tracemalloc` in the inference parent process, in MiB. Use Slurm's resident-memory accounting via `sacct -j JOBID --format=JobID,State,Elapsed,MaxRSS` to size `--mem`, including the memory cost of workers as tracked by your cluster. Use the saved matrices with `cnaseek call --matrix-dir ...` to rerun calling presets without re-reading alignments.
+
+## Process scaling
+
+`--threads` sets a process limit for chromosome segmentation, cell-private CNA scanning and per-cell alignment extraction. CNASeek also caps each pool by task count and Linux CPU affinity. Barcoded alignment extraction uses a single stream, with parallelism available during inference. Use `--threads 1` in environments that restrict multiprocessing.
+
+Run the scaling benchmark within a CPU allocation to compare M2, M2b and end-to-end wall time and parent-process traced peaks. Each stage's peak includes traced memory already live when the stage begins. With synthetic input, end-to-end starts after input generation. With HCDSIM matrices or a per-cell manifest, it includes input loading or extraction, respectively. The benchmark ends after classification.
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+python benchmarks/bench_parallel_scaling.py \
+  --chroms chr21,chr22,chr20 --n-cells 120 \
+  --threads-list 1,2,4,8 --outdir output/scaling
+```
+
+Use `--matrix-dir` with saved HCDSIM matrices or `--bam-manifest`, `--phased-vcf` and `--normal-cells` with staged HCDSIM alignments to measure extraction as well. Results are written to `parallel_scaling.csv`.

@@ -6,8 +6,9 @@ import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
 
+from ._parallel import effective_workers, limit_worker_threads, run_bounded_pool
 from .config import CNASeekConfig
-from .segmentation import Segment, _pelt_weighted_multichannel
+from .segmentation import Segment, _chromosome_spans, _pelt_weighted_multichannel
 
 
 @dataclass
@@ -430,7 +431,7 @@ def _scan_cell_private_cnas(
     clone_a: np.ndarray,
     clone_b: np.ndarray,
     ploidy: float,
-    bin_df: pd.DataFrame,
+    chrom_spans: List[Tuple[int, int]],
     state_table: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     cfg: CNASeekConfig,
     callable_mask: Optional[np.ndarray] = None,
@@ -483,15 +484,9 @@ def _scan_cell_private_cnas(
         N_cell[~callable_mask] = 0
         W_res[~callable_mask] = 0.0
 
-    chroms = bin_df["chrom"].to_numpy()
     w_min = max(2, cfg.private_min_bins)
     kernel = np.ones(w_min, dtype=float)
-    i = 0
-    while i < n_bins:
-        ch = chroms[i]
-        j = i
-        while j < n_bins and chroms[j] == ch:
-            j += 1
+    for i, j in chrom_spans:
         m = j - i
         if m >= cfg.private_min_bins * 2:
             # Fast O(m) vectorized max-window excursion pre-screen: skip PELT on quiet chromosomes
@@ -501,7 +496,6 @@ def _scan_cell_private_cnas(
             b_den = np.maximum(np.convolve(N_cell[i:j], kernel, mode="valid") * 0.25, 1.0)
             win_b_z2 = (b_num ** 2) / b_den
             if float(np.max(win_r_z2 + win_b_z2)) < 0.65 * cfg.private_bic_penalty:
-                i = j
                 continue
 
             pen = cfg.private_bic_penalty * 1.8
@@ -552,9 +546,82 @@ def _scan_cell_private_cnas(
                 if (ll_best - ll_base) >= req_gain and (a_vec[best_st] != c_a or b_vec[best_st] != c_b):
                     out_a[bins] = int(a_vec[best_st])
                     out_b[bins] = int(b_vec[best_st])
-        i = j
-
     return out_a, out_b
+
+
+def _init_private_scan_worker(clone_hap1, clone_hap2, clone_ploidy, chrom_spans, state_table,
+                              cfg, callable_mask):
+    global _private_scan_context
+    limit_worker_threads()
+    _private_scan_context = (clone_hap1, clone_hap2, clone_ploidy, chrom_spans, state_table,
+                             cfg, callable_mask)
+
+
+def _scan_private_chunk(task):
+    indices, clone_indices, rdr, bin_A, bin_B = task
+    hap1, hap2, ploidy, spans, states, cfg, mask = _private_scan_context
+    return [
+        (cell, *_scan_cell_private_cnas(rdr[:, k], bin_A[:, k], bin_B[:, k], hap1[:, g], hap2[:, g],
+                                       ploidy[g], spans, states, cfg, mask))
+        for k, (cell, g) in enumerate(zip(indices, clone_indices))
+    ]
+
+
+def scan_cells_private_cnas(
+    rdr: np.ndarray,
+    bin_A: np.ndarray,
+    bin_B: np.ndarray,
+    clone_hap1: np.ndarray,
+    clone_hap2: np.ndarray,
+    clone_int: np.ndarray,
+    unique_clones: List[str],
+    normal_clones: Dict[str, bool],
+    clone_ploidy: Dict[str, float],
+    bin_df: pd.DataFrame,
+    state_table: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    cfg: CNASeekConfig,
+    callable_mask: Optional[np.ndarray] = None,
+    *,
+    min_parallel_cells: int = 8,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Inherit each clone profile and scan cells belonging to tumor clones."""
+    cell_hap1 = clone_hap1[:, clone_int]
+    cell_hap2 = clone_hap2[:, clone_int]
+    eligible = [c for c in range(rdr.shape[1]) if not normal_clones.get(unique_clones[int(clone_int[c])], False)]
+    if not eligible:
+        return cell_hap1, cell_hap2
+
+    spans = _chromosome_spans(bin_df["chrom"].to_numpy())
+    ploidy = np.array([clone_ploidy[name] for name in unique_clones])
+    # With at least two cells per task (except the tail), this is the maximum chunk count.
+    workers = 1
+    if cfg.n_jobs != 1 and len(eligible) >= min_parallel_cells:
+        workers = effective_workers(cfg.n_jobs, (len(eligible) + 1) // 2)
+    if workers <= 1:
+        for c in eligible:
+            g = int(clone_int[c])
+            cell_hap1[:, c], cell_hap2[:, c] = _scan_cell_private_cnas(
+                rdr[:, c], bin_A[:, c], bin_B[:, c], clone_hap1[:, g], clone_hap2[:, g],
+                ploidy[g], spans, state_table, cfg, callable_mask,
+            )
+        return cell_hap1, cell_hap2
+
+    chunk_size = max(2, (len(eligible) + 2 * workers - 1) // (2 * workers))
+
+    def chunks():
+        for start in range(0, len(eligible), chunk_size):
+            indices = eligible[start:start + chunk_size]
+            yield indices, clone_int[indices], rdr[:, indices], bin_A[:, indices], bin_B[:, indices]
+
+    for _, profiles in run_bounded_pool(
+        "M2b private scan", chunks(), _scan_private_chunk, max_workers=workers,
+        initializer=_init_private_scan_worker,
+        initargs=(clone_hap1, clone_hap2, ploidy, spans, state_table, cfg, callable_mask),
+    ):
+        for c, pa, pb in profiles:
+            cell_hap1[:, c] = pa
+            cell_hap2[:, c] = pb
+    return cell_hap1, cell_hap2
 
 
 def call_copy_numbers_m3(
@@ -580,7 +647,7 @@ def call_copy_numbers_m3(
     3. Propagates clean clone profiles to cells and optionally scans single-cell residuals for
        high-confidence cell-private CNAs.
     """
-    n_bins, n_cells = rdr.shape
+    n_bins = rdr.shape[0]
     n_clones = len(unique_clones)
     n_segs = len(segments)
     state_table = _build_state_table(cfg.max_cn)
@@ -658,33 +725,14 @@ def call_copy_numbers_m3(
             clone_hap1[deleted, g] = 0
             clone_hap2[deleted, g] = 0
 
-    # Assign cell profiles: start from parent clone, then run M2b private scan if enabled
-    cell_hap1 = np.empty((n_bins, n_cells), dtype=int)
-    cell_hap2 = np.empty((n_bins, n_cells), dtype=int)
-
-    for c in range(n_cells):
-        g = int(clone_int[c])
-        cname = unique_clones[g]
-        ca = clone_hap1[:, g]
-        cb = clone_hap2[:, g]
-        if cfg.scan_cell_private and not normal_clones.get(cname, False):
-            pa, pb = _scan_cell_private_cnas(
-                cell_rdr=rdr[:, c],
-                cell_A=bin_A[:, c],
-                cell_B=bin_B[:, c],
-                clone_a=ca,
-                clone_b=cb,
-                ploidy=clone_ploidy[cname],
-                bin_df=bin_df,
-                state_table=state_table,
-                cfg=cfg,
-                callable_mask=private_mask,
-            )
-            cell_hap1[:, c] = pa
-            cell_hap2[:, c] = pb
-        else:
-            cell_hap1[:, c] = ca
-            cell_hap2[:, c] = cb
+    if cfg.scan_cell_private:
+        cell_hap1, cell_hap2 = scan_cells_private_cnas(
+            rdr, bin_A, bin_B, clone_hap1, clone_hap2, clone_int, unique_clones, normal_clones,
+            clone_ploidy, bin_df, state_table, cfg, private_mask,
+        )
+    else:
+        cell_hap1 = clone_hap1[:, clone_int]
+        cell_hap2 = clone_hap2[:, clone_int]
 
     return CopyNumberOutput(
         cell_hap1=cell_hap1,
