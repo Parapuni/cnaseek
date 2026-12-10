@@ -94,7 +94,8 @@ def _demo_data() -> tuple[CNASeekInput, dict]:
 
 def _demo(args: argparse.Namespace) -> None:
     data, truth = _demo_data()
-    result = CNASeekPipeline(preset=args.preset).run(data)
+    config = get_preset_config(args.preset, n_jobs=args.threads)
+    result = CNASeekPipeline(config=config).run(data)
     summary, _ = evaluate_result_against_gt(result, truth, preset_name=args.preset)
     export_result_for_hcbench(
         result, args.outdir, truth["haplotype_1"], truth["haplotype_2"], overwrite=args.overwrite
@@ -115,9 +116,9 @@ def _call(args: argparse.Namespace) -> None:
             "min_mapq", "min_baseq", "normal_bam", "normal_cells", "cohort_relative",
         )}
         if args.bam_dir is not None:
-            data = extract_from_bam_dir(args.bam_dir, args.phased_vcf, **options)
+            data = extract_from_bam_dir(args.bam_dir, args.phased_vcf, n_jobs=args.threads, **options)
         elif args.bam_manifest is not None:
-            data = extract_from_bam_manifest(args.bam_manifest, args.phased_vcf, **options)
+            data = extract_from_bam_manifest(args.bam_manifest, args.phased_vcf, n_jobs=args.threads, **options)
         else:
             options.update({name: getattr(args, name) for name in _BARCODE_DEFAULTS})
             data = extract_from_barcoded_bam(args.barcoded_bam, args.phased_vcf, **options)
@@ -130,7 +131,7 @@ def _call(args: argparse.Namespace) -> None:
         if args.save_matrices is not None:
             save_matrix_dir(data, args.save_matrices, overwrite=args.overwrite)
 
-    config = get_preset_config(args.preset, genome=args.genome, bin_size=args.bin_size)
+    config = get_preset_config(args.preset, genome=args.genome, bin_size=args.bin_size, n_jobs=args.threads)
     result = CNASeekPipeline(config=config).run(data)
     export_result_for_hcbench(
         result, args.outdir, overwrite=args.overwrite, reference_mode=reference_mode,
@@ -186,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
     for command in (demo, call):
         command.add_argument("--outdir", type=Path, required=True)
         command.add_argument("--preset", choices=PRESET_NAMES, default="Full_v2")
+        command.add_argument("--threads", type=_positive_int, default=1,
+                             help="Maximum processes for supported stages (default 1)")
         command.add_argument("--overwrite", action="store_true", help="Replace existing output files")
 
     inputs = call.add_mutually_exclusive_group(required=True)

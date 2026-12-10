@@ -12,10 +12,12 @@ from .classifier import ClassificationOutput, classify_hccna_events
 from .clustering import ClusteringOutput, cluster_cells_m1, cluster_cells_v0
 from .cn_caller import (
     CopyNumberOutput,
+    _build_state_table,
     call_copy_numbers_m3,
     call_copy_numbers_v0,
     compute_callable_bin_mask,
     refine_clonal_homdels,
+    scan_cells_private_cnas,
 )
 from .config import CNASeekConfig, get_preset_config
 from .phasing import (
@@ -57,7 +59,7 @@ class CNASeekResult:
     cn: CopyNumberOutput
     classification: ClassificationOutput
     elapsed_sec: float
-    peak_memory_mb: float
+    peak_memory_mb: float  # Peak traced allocations in the parent process, in MiB.
 
     def to_haplotype_combined_df(self, use_filtered_events: Optional[bool] = None) -> pd.DataFrame:
         """Return region x cell DataFrame with 'hap1|hap2' strings matching HCBench."""
@@ -160,7 +162,16 @@ class CNASeekPipeline:
         return rdr
 
     def run(self, data: CNASeekInput) -> CNASeekResult:
-        tracemalloc.start()
+        started_trace = not tracemalloc.is_tracing()
+        if started_trace:
+            tracemalloc.start()
+        try:
+            return self._run(data)
+        finally:
+            if started_trace:
+                tracemalloc.stop()
+
+    def _run(self, data: CNASeekInput) -> CNASeekResult:
         t0 = time.perf_counter()
 
         cfg = self.config
@@ -346,27 +357,16 @@ class CNASeekPipeline:
             # If +M1+M2 is active (scan_cell_private=True while use_joint_ploidy=False),
             # run M2b private scan on top of V0 clone ploidies so M2 vs M3 ablation is cleanly isolated!
             if cfg.scan_cell_private:
-                from .cn_caller import _build_state_table, _scan_cell_private_cnas
-
-                st_tab = _build_state_table(cfg.max_cn)
-                for c in range(len(data.cell_names)):
-                    g = int(clustering_out.clone_int[c])
-                    cname = clustering_out.unique_clones[g]
-                    if not clustering_out.normal_clones.get(cname, False):
-                        pa, pb = _scan_cell_private_cnas(
-                            cell_rdr=data.rdr[:, c],
-                            cell_A=phasing_out.bin_A[:, c],
-                            cell_B=phasing_out.bin_B[:, c],
-                            clone_a=cn_out.clone_hap1[:, g],
-                            clone_b=cn_out.clone_hap2[:, g],
-                            ploidy=cn_out.clone_ploidy[cname],
-                            bin_df=bin_df,
-                            state_table=st_tab,
-                            cfg=cfg,
-                            callable_mask=cn_out.callable_mask,
-                        )
-                        cn_out.cell_hap1[:, c] = pa
-                        cn_out.cell_hap2[:, c] = pb
+                hap1, hap2 = scan_cells_private_cnas(
+                    data.rdr, phasing_out.bin_A, phasing_out.bin_B, cn_out.clone_hap1, cn_out.clone_hap2,
+                    clustering_out.clone_int, clustering_out.unique_clones, clustering_out.normal_clones,
+                    cn_out.clone_ploidy, bin_df, _build_state_table(cfg.max_cn), cfg, cn_out.callable_mask,
+                )
+                # Preserve the V0 per-cell rounding for members of normal clones.
+                normal_members = norm_clone_mask[clustering_out.clone_int]
+                hap1[:, normal_members] = cn_out.cell_hap1[:, normal_members]
+                hap2[:, normal_members] = cn_out.cell_hap2[:, normal_members]
+                cn_out.cell_hap1, cn_out.cell_hap2 = hap1, hap2
 
         # --- 11-class hcCNA event classification stage (Raw + M4 Evidence-Filtered) ---
         cls_out = classify_hccna_events(
@@ -389,7 +389,6 @@ class CNASeekPipeline:
 
         elapsed = time.perf_counter() - t0
         _, peak_bytes = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
 
         return CNASeekResult(
             config=cfg,

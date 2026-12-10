@@ -13,6 +13,14 @@
 
 The ablation sequence is `V0`, `+M1`, `+M1+M2`, `+M1+M2+M3`, and `Full_v2`. The event vocabulary is `DEL`, `CNL_LOH`, `CNN_LOH`, `CNG_LOH`, `DUP`, `ARM-DEL`, `ARM-DUP`, `WCL`, `WCD`, `WGD`, and `Mirrored-subclonal-CNA`.
 
+## Parallel execution
+
+`CNASeekConfig.n_jobs` defaults to one. M2 pools clones and calibrates genome-wide noise in the parent, then dispatches independent contiguous chromosome runs and restores their original order. M3 infers ploidy and clone profiles in the parent. Both M3 and `+M1+M2` use the shared M2b scan, with compact clone state initialized once per worker and bounded chunks of eligible tumor-clone cells. Each cell's residual variance is still calibrated across its genome, and callability is passed through by the caller. Small workloads use the serial path.
+
+Per-cell alignment extraction validates the first file in the parent and shares its derived reference grid with workers. Each worker uses the file's own `@SQ` order for coordinate validation. Counts and failures follow the original directory or manifest order. Barcoded extraction and custom alignment backends use a single process. Worker BLAS and OpenMP runtimes are limited to one thread.
+
+In Python scripts that request multiple workers, place the calls under `if __name__ == "__main__":` so subprocesses can import the script safely.
+
 ## Callability and focal homozygous deletions
 
 The bin callability mask uses normal-clone depth when available. Without a normal clone, sufficient depth in any clone or credible normal-reference counts support callability. Copy-number fitting pools callable bins within the original M2 segments. Fully uncallable segments inherit a callable flanking state with positive copy number on the same chromosome, with `1|1` as the fallback. M2b preserves the parent state on uncallable bins, and M4 marks segments with fewer than half their bins callable as `UNMAPPABLE` in filtered annotations.

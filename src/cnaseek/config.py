@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from typing import Tuple
 
+from ._parallel import validate_n_jobs
+
 
 PRESET_NAMES = ("V0", "+M1", "+M1+M2", "+M1+M2+M3", "Full_v2")
 
@@ -76,6 +78,12 @@ class CNASeekConfig:
     homdel_normal_min_rdr: float = 0.40
     homdel_min_expected_1copy_reads: float = 25.0
     homdel_min_nb_llr: float = 8.0
+
+    # Maximum worker processes for supported stages.
+    n_jobs: int = 1
+
+    def __post_init__(self) -> None:
+        validate_n_jobs(self.n_jobs)
 
 
 def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:

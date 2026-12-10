@@ -13,7 +13,7 @@ import csv
 from dataclasses import dataclass
 import gzip
 from heapq import heappop, heappush
-from itertools import chain, groupby
+from itertools import chain, groupby, islice
 from pathlib import Path
 import re
 import shutil
@@ -22,6 +22,7 @@ from typing import Protocol
 
 import numpy as np
 
+from .._parallel import effective_workers, limit_worker_threads, run_bounded_pool, validate_n_jobs
 from ..binning import HG19_CENTROMERES, HG38_CENTROMERES, generate_reference_bins
 from ..pipeline import CNASeekInput, CNASeekPipeline
 
@@ -346,6 +347,15 @@ def _validate_header(actual: dict[str, int], selected: dict[str, int], path: Pat
             raise ValueError(f"{path}: @SQ length mismatch for {chrom}, expected {expected}, got {actual[chrom]}")
 
 
+def _open_header(
+    path: Path, selected: dict[str, int], ref_fasta: Path | str | None, backend: AlignmentBackend | None = None,
+) -> tuple[AlignmentBackend, dict[str, int]]:
+    reader = backend if backend is not None else _backend_for(path, ref_fasta)
+    sq = reader.read_header(path)
+    _validate_header(_autosomal_header(sq, path), selected, path)
+    return reader, sq
+
+
 def _eligible_reads(
     backend: AlignmentBackend, path: Path, sq: dict[str, int], selected: dict[str, int],
     min_mapq: int, *, barcode_tag: str | None, include_bases: bool,
@@ -480,7 +490,7 @@ class _MateBuffer:
 
 def _count_alignments(
     reads: Iterable[tuple[str, Alignment]], grids: dict[str, _ContigGrid], bin_size: int,
-    depth: np.ndarray, min_baseq: int, *, cell: int = 0,
+    depth: np.ndarray, min_baseq: int, *,
     barcode_columns: dict[str, int] | None = None,
     allele_counts: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
@@ -490,7 +500,7 @@ def _count_alignments(
         for _, read in contig_reads:
             if mates is not None:
                 mates.flush(before=read.pos)
-            column = cell if barcode_columns is None else barcode_columns.get(read.barcode)
+            column = 0 if barcode_columns is None else barcode_columns.get(read.barcode)
             if column is None:
                 continue
             depth[grid.bin_offset + (read.pos - 1) // bin_size, column] += 1
@@ -499,6 +509,34 @@ def _count_alignments(
                     mates.add(read, column, pos, block, allele, baseq)
         if mates is not None:
             mates.flush()
+
+
+def _count_single_cell(
+    path: Path, selected: dict[str, int], grids: dict[str, _ContigGrid], bin_size: int,
+    min_mapq: int, min_baseq: int, ref_fasta: Path | str | None, backend: AlignmentBackend | None = None,
+    *, counts: tuple[np.ndarray, np.ndarray, np.ndarray],
+    header: tuple[AlignmentBackend, dict[str, int]] | None = None,
+) -> None:
+    """Count into single-column views or buffers using the alignment's own header order."""
+    reader, sq = header if header is not None else _open_header(path, selected, ref_fasta, backend)
+    raw, allele_a, allele_b = counts
+    with closing(_eligible_reads(
+        reader, path, sq, selected, min_mapq, barcode_tag=None, include_bases=True,
+    )) as reads:
+        _count_alignments(reads, grids, bin_size, raw, min_baseq, allele_counts=(allele_a, allele_b))
+
+
+def _init_alignment_worker(selected, grids, bin_size, min_mapq, min_baseq, ref_fasta, n_bins, n_blocks):
+    global _alignment_context
+    limit_worker_threads()
+    _alignment_context = (selected, grids, bin_size, min_mapq, min_baseq, ref_fasta, n_bins, n_blocks)
+
+
+def _count_alignment_worker(path):
+    *options, n_bins, n_blocks = _alignment_context
+    counts = tuple(np.zeros((size, 1), dtype=np.int64) for size in (n_bins, n_blocks, n_blocks))
+    _count_single_cell(path, *options, counts=counts)
+    return tuple(matrix[:, 0] for matrix in counts)
 
 
 def _validate_ids(ids: Sequence[str], label: str) -> list[str]:
@@ -545,7 +583,9 @@ def _extract(
     cohort_relative: bool = False, ref_fasta: Path | str | None = None, min_mapq: int = 20,
     min_baseq: int = 15, backend: AlignmentBackend | None = None, barcode_tag: str | None = None,
     cell_barcodes: Path | str | Sequence[str] | None = None, min_cell_reads: int = 10_000,
+    n_jobs: int = 1,
 ) -> CNASeekInput:
+    validate_n_jobs(n_jobs)
     if sum((normal_bam is not None, normal_cells is not None, cohort_relative)) != 1:
         raise ValueError("Choose exactly one of normal_bam, normal_cells, or cohort_relative=True")
     if bin_size <= 0 or block_size <= 0 or bin_size % block_size:
@@ -565,15 +605,9 @@ def _extract(
         selected[chrom] = expected[chrom]
     _validate_header(first_lengths, selected, first)
 
-    def open_header(path: Path) -> tuple[AlignmentBackend, dict[str, int]]:
-        reader = backend if backend is not None else _backend_for(path, ref_fasta)
-        sq = reader.read_header(path)
-        _validate_header(_autosomal_header(sq, path), selected, path)
-        return reader, sq
-
     normal_path = Path(normal_bam) if normal_bam is not None else None
     if normal_path is not None:
-        normal_reader, normal_sq = open_header(normal_path)
+        normal_reader, normal_sq = _open_header(normal_path, selected, ref_fasta, backend)
 
     snps = _load_phased_snps(Path(phased_vcf), vcf_sample, selected)
     regions, block_regions, mapping, grids = _build_grid(
@@ -602,13 +636,31 @@ def _extract(
     raw = np.zeros((len(regions), len(cells)), dtype=np.int64)
     allele_a = np.zeros((len(block_regions), len(cells)), dtype=np.int64)
     allele_b = np.zeros_like(allele_a)
-    for column, (_, path) in enumerate(alignments):
-        reader, sq = (first_backend, first_sq) if column == 0 else open_header(path)
+    if barcode_columns is None:
+        matrices = (raw, allele_a, allele_b)
+        options = (selected, grids, bin_size, min_mapq, min_baseq, ref_fasta)
+        _count_single_cell(first, *options, counts=tuple(matrix[:, :1] for matrix in matrices),
+                           header=(first_backend, first_sq))
+        remaining = (path for _, path in islice(alignments, 1, None))
+        workers = 1
+        if backend is None and len(alignments) >= 4:
+            workers = effective_workers(n_jobs, len(alignments) - 1)
+        if workers > 1:
+            for index, (raw_col, a_col, b_col) in run_bounded_pool(
+                "BAM extraction", remaining, _count_alignment_worker, max_workers=workers,
+                initializer=_init_alignment_worker, initargs=(*options, len(regions), len(block_regions)),
+            ):
+                raw[:, index + 1], allele_a[:, index + 1], allele_b[:, index + 1] = raw_col, a_col, b_col
+        else:
+            for column, path in enumerate(remaining, start=1):
+                counts = tuple(matrix[:, column:column + 1] for matrix in matrices)
+                _count_single_cell(path, *options, backend=backend, counts=counts)
+    else:
         with closing(_eligible_reads(
-            reader, path, sq, selected, min_mapq, barcode_tag=barcode_tag, include_bases=True,
+            first_backend, first, first_sq, selected, min_mapq, barcode_tag=barcode_tag, include_bases=True,
         )) as reads:
             _count_alignments(
-                reads, grids, bin_size, raw, min_baseq, cell=column,
+                reads, grids, bin_size, raw, min_baseq,
                 barcode_columns=barcode_columns, allele_counts=(allele_a, allele_b),
             )
     if barcode_columns is not None and not (allele_a.any() or allele_b.any()):
@@ -632,8 +684,13 @@ def _extract(
     )
 
 
-def extract_from_bam_dir(bam_dir: Path | str, phased_vcf: Path | str, **options) -> CNASeekInput:
-    """Extract from sorted per-cell BAM, SAM, or SAM.gz files of a single format."""
+def extract_from_bam_dir(
+    bam_dir: Path | str, phased_vcf: Path | str, *, n_jobs: int = 1, **options,
+) -> CNASeekInput:
+    """Extract from sorted per-cell BAM, SAM, or SAM.gz files of a single format.
+
+    A custom backend is always used serially because it may not be picklable.
+    """
     alignments = []
     formats = set()
     for path in sorted(Path(bam_dir).iterdir()):
@@ -645,13 +702,16 @@ def extract_from_bam_dir(bam_dir: Path | str, phased_vcf: Path | str, **options)
     _validate_ids([cell for cell, _ in alignments], "Alignment directory")
     if len(formats) > 1:
         raise ValueError("Alignment directory contains mixed formats; use a manifest for mixed inputs")
-    return _extract(alignments, phased_vcf, **options)
+    return _extract(alignments, phased_vcf, n_jobs=n_jobs, **options)
 
 
 def extract_from_bam_manifest(
-    manifest_path: Path | str, phased_vcf: Path | str, **options,
+    manifest_path: Path | str, phased_vcf: Path | str, *, n_jobs: int = 1, **options,
 ) -> CNASeekInput:
-    """Extract from a two-column TSV listing cell IDs and paths relative to the manifest."""
+    """Extract from a two-column TSV listing cell IDs and paths relative to the manifest.
+
+    A custom backend is always used serially because it may not be picklable.
+    """
     manifest = Path(manifest_path)
     alignments = []
     with manifest.open(encoding="utf-8-sig", newline="") as stream:
@@ -664,18 +724,21 @@ def extract_from_bam_manifest(
                 raise ValueError(f"{manifest}: expected two columns, cell_id and path")
             alignments.append((row[0], manifest.parent / row[1]))
     _validate_ids([cell for cell, _ in alignments], "Alignment manifest")
-    return _extract(alignments, phased_vcf, **options)
+    return _extract(alignments, phased_vcf, n_jobs=n_jobs, **options)
 
 
 def extract_from_barcoded_bam(
     bam_path: Path | str, phased_vcf: Path | str, barcode_tag: str = "CB",
     cell_barcodes: Path | str | Sequence[str] | None = None, min_cell_reads: int = 10_000,
-    **options,
+    *, n_jobs: int = 1, **options,
 ) -> CNASeekInput:
-    """Extract using exact barcode tags, discovering cells in a depth-only pass if needed."""
+    """Extract exact barcode tags from a single stream, regardless of n_jobs.
+
+    If needed, discover cells in a depth-only pass before counting alleles.
+    """
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]", barcode_tag):
         raise ValueError("barcode_tag must be a two-character SAM tag")
     return _extract(
         [("", Path(bam_path))], phased_vcf, barcode_tag=barcode_tag,
-        cell_barcodes=cell_barcodes, min_cell_reads=min_cell_reads, **options,
+        cell_barcodes=cell_barcodes, min_cell_reads=min_cell_reads, n_jobs=n_jobs, **options,
     )
