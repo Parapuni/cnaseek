@@ -130,7 +130,7 @@ def generate_reference_bins(
         _, _, chr_len = centro_map[ch]
         start = 1
         k = 1
-        while start < chr_len:
+        while start <= chr_len:
             end = min(bin_size * k, chr_len)
             regions.append(f"{ch}:{start}-{end}")
             k += 1

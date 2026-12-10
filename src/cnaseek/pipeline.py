@@ -40,6 +40,7 @@ class CNASeekInput:
     block_to_bin: np.ndarray               # (n_blocks,) mapping each haplotype block -> bin index
     raw_counts: Optional[np.ndarray] = None       # (n_bins, n_cells) raw per-bin read counts
     normal_ref_counts: Optional[np.ndarray] = None  # (n_bins,) matched/pseudo normal reference counts
+    block_regions: Optional[List[str]] = None     # (n_blocks,) 1-based inclusive block labels
 
 
 @dataclass
@@ -139,15 +140,24 @@ class CNASeekPipeline:
 
     @staticmethod
     def compute_rdr_from_counts(raw_counts: np.ndarray, normal_ref_counts: np.ndarray) -> np.ndarray:
-        """CNASeek Eq. (1): RDR normalized against diploid reference and library sizes."""
-        nb = np.maximum(normal_ref_counts.astype(float), 1.0)
-        rc = raw_counts.astype(float)
-        ratio = rc / nb[:, None]
-        scale = np.sum(nb) / np.maximum(np.sum(rc, axis=0, keepdims=True), 1.0)
-        rdr = ratio * scale
-        # Normalize each cell's valid bins to mean 1.0 to remove residual GC/reference drift
-        cell_means = np.maximum(np.mean(rdr, axis=0, keepdims=True), 1e-6)
-        return rdr / cell_means
+        """Normalize each cell's RDR over bins with positive diploid reference counts."""
+        nb = np.asarray(normal_ref_counts, dtype=float)
+        supported = nb > 0
+        if not np.any(supported):
+            raise ValueError("normal_ref_counts must have at least one positive bin")
+        rc = np.asarray(raw_counts)
+        ref_supported = nb[supported]
+        counts_supported = rc[supported]
+        rdr_sup = counts_supported / ref_supported[:, None]
+        scale = ref_supported.sum() / np.maximum(counts_supported.sum(axis=0, dtype=float), 1.0)
+        rdr_sup *= scale
+        cell_mean = rdr_sup.mean(axis=0)
+        positive_mean = cell_mean > 0
+        np.divide(rdr_sup, cell_mean, out=rdr_sup, where=positive_mean)
+        rdr_sup[:, ~positive_mean] = 0.0
+        rdr = np.zeros_like(rc, dtype=float)
+        rdr[supported] = rdr_sup
+        return rdr
 
     def run(self, data: CNASeekInput) -> CNASeekResult:
         tracemalloc.start()

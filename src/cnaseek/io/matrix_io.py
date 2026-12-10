@@ -1,17 +1,20 @@
-"""Load aligned bin-level and sub-bin allele count matrices."""
+"""Load and save aligned bin-level and sub-bin allele count matrices."""
 
 from bisect import bisect_right
 import csv
 from pathlib import Path
 import re
+from typing import Dict
 
 import numpy as np
 import pandas as pd
 
 from ..binning import chrom_sort_key
 from ..pipeline import CNASeekInput
+from .hcbench_export import _stage_output_dir
 
 _REGION = re.compile(r"(chr[^\s:]+):([0-9]+)-([0-9]+)")
+_MATRIX_NAMES = ("rdr", "allele_A", "allele_B", "raw_counts", "normal_ref")
 
 
 def _read_matrix(indir: Path, name: str, *, required: bool = True) -> pd.DataFrame | None:
@@ -148,4 +151,38 @@ def load_matrix_dir(indir: Path | str, genome: str = "hg38") -> CNASeekInput:
         block_to_bin=_map_blocks(bins, blocks),
         raw_counts=raw.loc[bins, cells].to_numpy(dtype=float, copy=True) if raw is not None else None,
         normal_ref_counts=normal_ref,
+        block_regions=[f"{chrom}:{start}-{end}" for chrom, start, end in blocks],
     )
+
+
+def save_matrix_dir(
+    data: CNASeekInput, outdir: Path | str, overwrite: bool = False,
+) -> Dict[str, str]:
+    """Write matrix TSVs together, removing stale matrix variants on overwrite."""
+    blocks = data.block_regions
+    if blocks is None:
+        if len(data.block_to_bin) != len(data.regions) or not np.array_equal(
+            data.block_to_bin, np.arange(len(data.regions))
+        ):
+            raise ValueError("block_regions are required for sub-bin allele matrices")
+        blocks = data.regions
+    if len(blocks) != data.block_A.shape[0]:
+        raise ValueError("block_regions length must match the number of allele blocks")
+
+    tables = {
+        "rdr": (data.rdr, data.regions, data.cell_names),
+        "allele_A": (data.block_A, blocks, data.cell_names),
+        "allele_B": (data.block_B, blocks, data.cell_names),
+    }
+    if data.raw_counts is not None:
+        tables["raw_counts"] = (data.raw_counts, data.regions, data.cell_names)
+    if data.normal_ref_counts is not None:
+        tables["normal_ref"] = (data.normal_ref_counts, data.regions, ["reads"])
+
+    destination = Path(outdir)
+    filenames = {f"{name}{suffix}" for name in _MATRIX_NAMES for suffix in (".tsv", ".csv")}
+    with _stage_output_dir(destination, filenames, overwrite) as staged:
+        for name, (values, regions, columns) in tables.items():
+            table = pd.DataFrame(values, index=regions, columns=columns)
+            table.to_csv(staged / f"{name}.tsv", sep="\t", index_label="region")
+    return {name: str(destination / f"{name}.tsv") for name in tables}

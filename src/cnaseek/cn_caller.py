@@ -61,6 +61,8 @@ def compute_callable_bin_mask(
         members = clone_int == g
         if np.any(members):
             callable_mask |= rdr[:, members].mean(axis=1) >= min_rdr
+    if normal_ref_counts is not None:
+        callable_mask &= normal_ref_counts > 0
     return callable_mask
 
 
