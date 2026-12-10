@@ -1,7 +1,9 @@
 """CNASeek result export and chromosome-level HCBench haplotype alignment."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 import json
+from os.path import normcase
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -79,18 +81,9 @@ def align_chromosome_haplotypes_to_gt(
     return out
 
 
-def export_result_for_hcbench(
-    res: CNASeekResult,
-    outdir: Path | str,
-    gt_hap1: pd.DataFrame | None = None,
-    gt_hap2: pd.DataFrame | None = None,
-    overwrite: bool = False,
-) -> Dict[str, str]:
-    """Stage the complete export and publish it with a directory rename."""
-    if (gt_hap1 is None) != (gt_hap2 is None):
-        raise ValueError("Ground truth requires both haplotype matrices")
-
-    destination = Path(outdir)
+@contextmanager
+def _stage_output_dir(destination: Path, filenames: set[str], overwrite: bool):
+    """Publish a set of files together, preserving other destination entries."""
     if destination.name in {"", ".."}:
         raise ValueError("Use a named output directory")
     out = destination.parent.resolve() / destination.name
@@ -106,7 +99,7 @@ def export_result_for_hcbench(
         raise FileExistsError(f"An export is already in progress or needs recovery: {lock}") from error
     previous = lock / "previous"
     try:
-        for name in _FILENAMES.values():
+        for name in sorted(filenames):
             target = out / name
             if target.exists() or target.is_symlink():
                 if not overwrite or target.is_dir():
@@ -114,38 +107,15 @@ def export_result_for_hcbench(
 
         with TemporaryDirectory(dir=out.parent, prefix=f".{out.name}.stage-") as stage_dir:
             staged = Path(stage_dir)
-            dfs = res.to_split_dfs()
-            if gt_hap1 is not None and gt_hap2 is not None:
-                dfs = align_chromosome_haplotypes_to_gt(dfs, gt_hap1, gt_hap2)
-            for key in _MATRIX_KEYS:
-                dfs[key].to_csv(staged / _FILENAMES[key], index=False)
-            res.to_clusters_df()[["cell_id", "clone_id"]].to_csv(
-                staged / _FILENAMES["clusters"], index=False
-            )
-            for key, frame, columns in (
-                ("clone_segments", res.classification.clone_segments_df, _CLONE_SEGMENT_COLUMNS),
-                ("mirrored_pred", res.classification.mirrored_clones_df, _MIRRORED_COLUMNS),
-            ):
-                if frame.empty:
-                    frame = pd.DataFrame(columns=columns)
-                frame.to_csv(staged / _FILENAMES[key], index=False)
-            metadata = {
-                "version": __version__,
-                "config": asdict(res.config),
-                "n_bins": len(res.bin_df),
-                "n_cells": len(res.cell_names),
-                "elapsed_sec": res.elapsed_sec,
-                "peak_memory_mb": res.peak_memory_mb,
-            }
-            (staged / _FILENAMES["run_metadata"]).write_text(
-                json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-            )
-
+            yield staged
             if out.exists():
                 # Keep other entries intact and omit every previous export file.
+                ignored = {normcase(name) for name in filenames}
                 shutil.copytree(
                     out, staged, dirs_exist_ok=True, symlinks=True,
-                    ignore=lambda path, names: set(_FILENAMES.values()) if Path(path) == out else (),
+                    ignore=lambda path, names: (
+                        [name for name in names if normcase(name) in ignored] if Path(path) == out else ()
+                    ),
                 )
                 out.rename(previous)
             try:
@@ -160,5 +130,50 @@ def export_result_for_hcbench(
         # Keep the original directory available for recovery if rollback itself failed.
         if not previous.exists():
             lock.rmdir()
+
+
+def export_result_for_hcbench(
+    res: CNASeekResult,
+    outdir: Path | str,
+    gt_hap1: pd.DataFrame | None = None,
+    gt_hap2: pd.DataFrame | None = None,
+    overwrite: bool = False,
+    *,
+    reference_mode: str | None = None,
+) -> Dict[str, str]:
+    """Stage the complete export and publish it with a directory rename."""
+    if (gt_hap1 is None) != (gt_hap2 is None):
+        raise ValueError("Ground truth requires both haplotype matrices")
+
+    destination = Path(outdir)
+    with _stage_output_dir(destination, set(_FILENAMES.values()), overwrite) as staged:
+        dfs = res.to_split_dfs()
+        if gt_hap1 is not None and gt_hap2 is not None:
+            dfs = align_chromosome_haplotypes_to_gt(dfs, gt_hap1, gt_hap2)
+        for key in _MATRIX_KEYS:
+            dfs[key].to_csv(staged / _FILENAMES[key], index=False)
+        res.to_clusters_df()[["cell_id", "clone_id"]].to_csv(
+            staged / _FILENAMES["clusters"], index=False
+        )
+        for key, frame, columns in (
+            ("clone_segments", res.classification.clone_segments_df, _CLONE_SEGMENT_COLUMNS),
+            ("mirrored_pred", res.classification.mirrored_clones_df, _MIRRORED_COLUMNS),
+        ):
+            if frame.empty:
+                frame = pd.DataFrame(columns=columns)
+            frame.to_csv(staged / _FILENAMES[key], index=False)
+        metadata = {
+            "version": __version__,
+            "config": asdict(res.config),
+            "n_bins": len(res.bin_df),
+            "n_cells": len(res.cell_names),
+            "elapsed_sec": res.elapsed_sec,
+            "peak_memory_mb": res.peak_memory_mb,
+        }
+        if reference_mode is not None:
+            metadata["reference_mode"] = reference_mode
+        (staged / _FILENAMES["run_metadata"]).write_text(
+            json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
     return {key: str(destination / name) for key, name in _FILENAMES.items()}

@@ -490,7 +490,10 @@ def test_callable_bin_mask_and_unmappable_annotation(chr21_22_bins):
         rdr, raw, ref, clone_int, clone_names, {}, cfg,
     )
     np.testing.assert_array_equal(with_normals, [True, False, True, False, False, False])
-    np.testing.assert_array_equal(without_normals, [True, True, False, True, True, True])
+    np.testing.assert_array_equal(without_normals, [True, True, False, False, False, True])
+    rescued_rdr = rdr.copy()
+    rescued_rdr[2, 1] = 1.0
+    assert compute_callable_bin_mask(rescued_rdr, raw, ref, clone_int, clone_names, {}, cfg)[2]
 
     haps = np.array([[1, 1], [1, 1], [1, 0], [1, 0], [1, 0], [1, 1]])
     snp = np.zeros_like(haps)

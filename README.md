@@ -35,11 +35,31 @@ cnaseek call --matrix-dir path/to/matrices --outdir output/calls
 | `raw_counts.tsv` or `raw_counts.csv` (optional) | Raw read counts over the same bins and cells as RDR. |
 | `normal_ref.tsv` or `normal_ref.csv` (optional) | Reference counts covering every RDR bin. Multiple count columns are summed per bin. |
 
-The first column contains 1-based, inclusive `chr:start-end` identifiers such as `chr21:1-100000`. Value columns must contain finite, nonnegative numbers. The loader sorts regions genomically and aligns the cell columns to the RDR header. BAM input is reserved for Milestone 2.
+The first column contains 1-based, inclusive `chr:start-end` identifiers such as `chr21:1-100000`. Value columns must contain finite, nonnegative numbers. The loader sorts regions genomically and aligns the cell columns to the RDR header.
+
+### Coordinate-sorted alignments
+
+```bash
+cnaseek call --bam-dir alignments --phased-vcf donor.vcf.gz \
+  --normal-bam normal.bam --outdir output/per-cell
+cnaseek call --bam-manifest cells.tsv --phased-vcf donor.vcf.gz \
+  --normal-cells diploid_cells.txt --outdir output/manifest
+cnaseek call --barcoded-bam tumor.bam --cell-barcodes barcodes.txt \
+  --phased-vcf donor.vcf.gz --normal-bam normal.bam \
+  --save-matrices output/matrices --outdir output/barcoded
+```
+
+- `--bam-dir` discovers one `.bam`, `.sam`, or `.sam.gz` file per cell in a directory of a single alignment format. The filename stem is the cell ID. `--bam-manifest` reads a two-column TSV of `cell_id` and `path` with an optional header. Relative paths are resolved against the manifest directory. Manifests can list BAM, CRAM, SAM, or gzip-compressed SAM files.
+- `--barcoded-bam` reads one tagged alignment file. It uses the full `CB:Z` tag by default, including suffixes such as `-1`. Supply a whitelist with `--cell-barcodes` or discover cells with at least `--min-cell-reads` eligible alignments on selected contigs (default `10000`). Barcode and normal-cell lists contain one ID per line.
+- Alignment mode requires a phased germline VCF and one depth reference. Use `--normal-bam` for a matched bulk normal, `--normal-cells` for known diploid cells, or `--cohort-relative` to explicitly pool the cohort. The cohort-relative reference can attenuate gains and losses shared by most cells. The export records the reference mode in `run_metadata.json`.
+- Alignment input is limited to autosomes. `--chroms 21,chr22` selects a subset of the chromosomes in the primary header. Alignment headers and any VCF length annotations must match the selected `--genome`. A multisample VCF requires `--vcf-sample`. The default 50 kb allele tile size (`--block-size`) must divide `--bin-size` evenly.
+- SAM works with the core installation. Run `pip install -e ".[bam]"` or put `samtools` on `PATH` for BAM and CRAM. Use `--ref-fasta` to supply the reference FASTA for CRAM. `--save-matrices` writes reusable TSVs for `--matrix-dir`.
 
 ## Linux cluster / Linux 集群
 
 Activate a virtual environment on the cluster, install the editable package from the checkout, and use a separate output directory for each job. The figure script uses Matplotlib's headless Agg backend. Use the `bench` and `plot` extras plus the dependencies of your HCDSIM and HCBench checkouts for the full workflow.
+
+See the [Linux cluster guide](docs/linux_cluster.md) for Slurm jobs running CNASeek on HCDSIM per-cell alignments and 10x or CHISEL-style barcoded alignments.
 
 ```bash
 python -m venv .venv
