@@ -1,7 +1,7 @@
 """11-class complex hcCNA event classification (raw HCBench-compatible rules + M4 evidence filter)."""
 
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 from scipy.special import betaln
@@ -140,6 +140,7 @@ def classify_hccna_events(
     phase_conf: np.ndarray,
     bin_df: pd.DataFrame,
     cfg: CNASeekConfig,
+    callable_mask: Optional[np.ndarray] = None,
 ) -> ClassificationOutput:
     """
     M4 Dual-Mode 11-Class Complex hcCNA Classifier:
@@ -149,6 +150,7 @@ def classify_hccna_events(
       (1) Zero/low-SNP false LOH calls (`LOW_SNP_SUPPORT`),
       (2) Non-WGD triploid (2|1) misclassified as WGD by naive >80% DUP breadth (`NON_WGD_BROAD_GAIN`),
       (3) Phase-switch or balanced-collapse false Mirrored-subclonal-CNAs (`LOW_MIRROR_EVIDENCE`).
+    - Uses the callability mask to flag predominantly uncallable segments as `UNMAPPABLE`.
     """
     centro_df = get_centromere_df(cfg.genome).set_index("chrom")
     total_genome_bp = float(centro_df["chrom_length"].sum())
@@ -292,6 +294,8 @@ def classify_hccna_events(
                     filt_t = "NEUTRAL"
 
             qc_str = "PASS" if not qc_flags else ";".join(qc_flags)
+            if callable_mask is not None and 2 * np.count_nonzero(callable_mask[i:j]) < j - i:
+                filt_t = qc_str = "UNMAPPABLE"
             clone_seg_rows.append(
                 {
                     "clone": cname,

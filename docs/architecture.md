@@ -13,6 +13,12 @@
 
 The ablation sequence is `V0`, `+M1`, `+M1+M2`, `+M1+M2+M3`, and `Full_v2`. The event vocabulary is `DEL`, `CNL_LOH`, `CNN_LOH`, `CNG_LOH`, `DUP`, `ARM-DEL`, `ARM-DUP`, `WCL`, `WCD`, `WGD`, and `Mirrored-subclonal-CNA`.
 
+## Callability and focal homozygous deletions
+
+The bin callability mask uses normal-clone depth when available. Without a normal clone, sufficient depth in any clone or credible normal-reference counts support callability. Copy-number fitting pools callable bins within the original M2 segments. Fully uncallable segments inherit a callable flanking state with positive copy number on the same chromosome, with `1|1` as the fallback. M2b preserves the parent state on uncallable bins, and M4 marks segments with fewer than half their bins callable as `UNMAPPABLE` in filtered annotations.
+
+Focal homozygous-deletion refinement runs per tumor clone after ploidy and segment states are inferred, including after the flat-WGD shortcut. It uses fixed ploidy, callable low-RDR runs, SNP depth, and raw-read depletion when available. RDR-only calls require a longer, deeper dip with contrast at its callable flanks. The original M2 partition and ploidy estimates are preserved. Cells inherit the refined calls before the private-CNA scan. The refinement is enabled from `+M1+M2` onward, where it uses the ploidy estimated by the selected caller.
+
 ## Nine invariants from the v2 handoff
 
 1. **Model allelic error per read.** `cn_caller._build_state_table` uses `p_vec = (1.0 - 2.0 * eps) * (b_vec / t_vec) + eps` with `eps = 0.012`. LOH states such as `1|0` and `2|0` must have the same error floor. Pseudocount smoothing `(b_vec + eps) / (t_vec + 2.0 * eps)` would spuriously favor higher ploidy on LOH and break M07.
