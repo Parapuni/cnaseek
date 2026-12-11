@@ -35,6 +35,7 @@ venv/
 
 # Papers, outputs, scratch & OS clutter
 *.pdf
+!docs/figures/*.pdf
 output/
 outputs/
 data/
