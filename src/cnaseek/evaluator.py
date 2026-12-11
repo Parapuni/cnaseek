@@ -7,7 +7,9 @@ from scipy.stats import spearmanr
 from sklearn.metrics import adjusted_mutual_info_score, adjusted_rand_score, f1_score
 
 from .binning import get_centromere_df
-from .classifier import _arm_cnv_type, _classify_size_bp
+from .classifier import (
+    _base_cnv_type, _chromosome_arms, _classify_size_bp, _event_breadths, _promote_event,
+)
 from cnaseek.io.hcbench_export import align_chromosome_haplotypes_to_gt
 from .pipeline import CNASeekResult
 
@@ -93,6 +95,7 @@ def _annotate_gt_11class_bins(
     bin_df: pd.DataFrame,
     genome: str = "hg38",
     breadth_thresh: float = 0.80,
+    callable_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[int, bool]]:
     """
     Annotate every (bin, cell) in GT or Prediction with its 11-class hcCNA type and scale
@@ -112,13 +115,14 @@ def _annotate_gt_11class_bins(
     type_mat = np.full((n_bins, n_cells), "NEUTRAL", dtype=object)
     size_mat = np.full((n_bins, n_cells), "none", dtype=object)
     cell_wgd: Dict[int, bool] = {}
-    total_bp = float(lengths.sum())
+    callable_bins = np.ones(n_bins, dtype=bool) if callable_mask is None else callable_mask
+    arms = _chromosome_arms(chroms, starts, ends, callable_bins, centro, breadth_thresh)
+    wgd_cutoff = 0.45 * lengths.sum()
 
     for c in range(n_cells):
         a_c, b_c = gt_h1[:, c], gt_h2[:, c]
-        dup_bp = float(lengths[(a_c + b_c > 2) & (a_c > 0) & (b_c > 0)].sum())
-        both2_bp = float(lengths[(a_c >= 2) & (b_c >= 2)].sum())
-        is_wgd = (dup_bp / max(total_bp, 1.0) >= breadth_thresh) and (both2_bp / max(total_bp, 1.0) >= 0.45)
+        raw_wgd, breadths = _event_breadths(a_c, b_c, arms, lengths, breadth_thresh)
+        is_wgd = bool(raw_wgd and lengths[(a_c >= 2) & (b_c >= 2)].sum() >= wgd_cutoff)
         cell_wgd[c] = is_wgd
 
         diff_b = np.zeros(n_bins, dtype=bool)
@@ -134,33 +138,12 @@ def _annotate_gt_11class_bins(
             ch = str(chroms[i])
             s_bp, e_bp = int(starts[i]), int(ends[j - 1])
             sz = _classify_size_bp(e_bp - s_bp + 1, 3_000_000, 10_000_000)
-            p_end, q_start, chr_len = (
-                (int(centro.loc[ch, "p_arm_end"]), int(centro.loc[ch, "q_arm_start"]), int(centro.loc[ch, "chrom_length"]))
-                if ch in centro.index
-                else (e_bp // 2, e_bp // 2 + 1, e_bp)
+            _, _, tp = _promote_event(
+                _base_cnv_type(int(a_c[i]), int(b_c[i])), i, j, s_bp, e_bp,
+                arms[ch], breadths[ch], is_wgd,
             )
-            tp = _arm_cnv_type(int(a_c[i]), int(b_c[i]), s_bp, e_bp, p_end, q_start, chr_len)
             type_mat[i:j, c] = tp
-            size_mat[i:j, c] = sz
-
-        # Chromosome-wide WCD / WCL promotion (when not WGD)
-        if not is_wgd:
-            for ch in np.unique(chroms):
-                m = chroms == ch
-                ch_bp = float(lengths[m].sum())
-                ac, bc = a_c[m], b_c[m]
-                if float(lengths[m][(ac + bc > 2) & (ac > 0) & (bc > 0)].sum()) / max(ch_bp, 1.0) >= breadth_thresh:
-                    dup_m = m & np.isin(type_mat[:, c], ["DUP", "ARM-DUP"])
-                    type_mat[dup_m, c] = "WCD"
-                    size_mat[dup_m, c] = "broad"
-                elif float(lengths[m][(ac == 0) | (bc == 0)].sum()) / max(ch_bp, 1.0) >= breadth_thresh:
-                    loss_m = m & np.isin(type_mat[:, c], ["DEL", "CNL_LOH", "CNN_LOH", "CNG_LOH", "ARM-DEL"])
-                    type_mat[loss_m, c] = "WCL"
-                    size_mat[loss_m, c] = "broad"
-        else:
-            wgd_m = np.isin(type_mat[:, c], ["DUP", "ARM-DUP"])
-            type_mat[wgd_m, c] = "WGD"
-            size_mat[wgd_m, c] = "broad"
+            size_mat[i:j, c] = "broad" if tp in ("WGD", "WCD", "WCL") else sz
 
     return type_mat, size_mat, cell_wgd
 
@@ -263,8 +246,13 @@ def evaluate_result_against_gt(
     onset_broad = float(np.mean(onset_by_scale["broad"])) if onset_by_scale["broad"] else np.nan
 
     # --- 4. Accumulated 11-Class Complex hcCNA Detection (GT-region ACC + Whole-Genome F1!) ---
-    gt_type_mat, gt_size_mat, gt_wgd_cells = _annotate_gt_11class_bins(g_h1, g_h2, result.bin_df, result.config.genome)
-    pr_type_mat, pr_size_mat, pr_wgd_cells = _annotate_gt_11class_bins(p_h1, p_h2, result.bin_df, result.config.genome)
+    breadth = result.config.event_breadth_thresh
+    gt_type_mat, gt_size_mat, gt_wgd_cells = _annotate_gt_11class_bins(
+        g_h1, g_h2, result.bin_df, result.config.genome, breadth,
+    )
+    pr_type_mat, pr_size_mat, pr_wgd_cells = _annotate_gt_11class_bins(
+        p_h1, p_h2, result.bin_df, result.config.genome, breadth, result.cn.callable_mask,
+    )
 
     # Apply M4 filtered overrides onto pr_type_mat when result.config.filter_events is True
     if result.config.filter_events and not result.classification.clone_segments_df.empty:

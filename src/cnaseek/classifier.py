@@ -60,22 +60,76 @@ def _base_cnv_type(a: int, b: int) -> str:
     return "NEUTRAL"
 
 
-def _arm_cnv_type(
-    a: int,
-    b: int,
-    start: int,
-    end: int,
-    p_end: int,
-    q_start: int,
-    chr_len: int,
-) -> str:
-    covers_p = (start <= 1) and (end >= p_end)
-    covers_q = (start <= q_start) and (end >= chr_len)
-    if (a == 0 or b == 0) and (covers_p or covers_q):
-        return "ARM-DEL"
-    if (a > 1 or b > 1) and (a > 0 and b > 0) and (covers_p or covers_q):
-        return "ARM-DUP"
-    return _base_cnv_type(a, b)
+@dataclass
+class _ChromosomeArms:
+    first_bin: int
+    weights: np.ndarray  # Callable base pairs per bin in the whole chromosome, p arm, and q arm.
+    cutoffs: np.ndarray
+    p_end: int
+    q_start: int
+    single_arm: bool
+
+    def broad(self, bp: np.ndarray) -> np.ndarray:
+        return (self.cutoffs > 0) & (bp >= self.cutoffs)
+
+
+def _chromosome_arms(chroms, starts, ends, callable_mask, centro_df, threshold):
+    arms = {}
+    first = 0
+    boundaries = np.r_[np.flatnonzero(chroms[1:] != chroms[:-1]) + 1, len(chroms)]
+    for stop in boundaries:
+        ch = chroms[first]
+        lo, hi = starts[first:stop], ends[first:stop]
+        if ch in centro_df.index:
+            p_end = int(centro_df.loc[ch, "p_arm_end"])
+            q_start = int(centro_df.loc[ch, "q_arm_start"])
+        else:
+            p_end = (int(lo[0]) + int(hi[-1])) // 2
+            q_start = p_end + 1
+
+        weights = np.column_stack((
+            hi - lo + 1,
+            np.maximum(np.minimum(hi, p_end) - lo + 1, 0),
+            np.maximum(hi - np.maximum(lo, q_start) + 1, 0),
+        ))
+        weights *= callable_mask[first:stop, None]
+        total, p_bp, q_bp = weights.sum(axis=0)
+        arms[ch] = _ChromosomeArms(
+            first, weights, threshold * np.array([total, p_bp, q_bp]),
+            p_end, q_start, p_bp < 0.15 * total or q_bp == 0,
+        )
+        first = stop
+    return arms
+
+
+def _event_breadths(a, b, arms, lengths, threshold):
+    gain = (a + b > 2) & (a > 0) & (b > 0)
+    loss = (a == 0) | (b == 0)
+    raw_wgd = lengths[gain].sum() >= threshold * lengths.sum()
+    breadths = {}
+    for ch, geometry in arms.items():
+        rows = slice(geometry.first_bin, geometry.first_bin + len(geometry.weights))
+        breadths[ch] = (
+            geometry.broad(geometry.weights.T @ gain[rows]),
+            geometry.broad(geometry.weights.T @ loss[rows]),
+        )
+    return raw_wgd, breadths
+
+
+def _promote_event(base_type, i, j, start, end, geometry, breadth, raw_wgd):
+    """Return the arm label, chromosome label, and final raw label for a segment."""
+    is_gain = base_type == "DUP"
+    broad = breadth[0 if is_gain else 1]
+    if base_type == "DEL":
+        # A focal homozygous deletion keeps its own label inside a broader loss.
+        first = geometry.first_bin
+        broad = geometry.broad(geometry.weights[i - first:j - first].sum(axis=0))
+    whole, p_arm, q_arm = broad
+    covers_arm = (p_arm and start <= geometry.p_end) or (q_arm and end >= geometry.q_start)
+    arm_type = ("ARM-DUP" if is_gain else "ARM-DEL") if covers_arm else base_type
+    is_whole = (whole if geometry.single_arm else p_arm and q_arm)
+    chrom_type = ("WCD" if is_gain else "WCL") if is_whole else arm_type
+    return arm_type, chrom_type, "WGD" if raw_wgd and is_gain else chrom_type
 
 
 def _log_beta_binom_marginal(a_cnt: float, b_cnt: float, alpha: float, beta: float) -> float:
@@ -153,20 +207,19 @@ def classify_hccna_events(
     - Uses the callability mask to flag predominantly uncallable segments as `UNMAPPABLE`.
     """
     centro_df = get_centromere_df(cfg.genome).set_index("chrom")
-    total_genome_bp = float(centro_df["chrom_length"].sum())
 
     chroms = bin_df["chrom"].to_numpy()
     starts = bin_df["start"].to_numpy(int)
     ends = bin_df["end"].to_numpy(int)
     lengths = ends - starts + 1
-    regions = bin_df["region"].to_numpy()
     n_bins = len(bin_df)
     n_clones = len(unique_clones)
+    callable_bins = np.ones(n_bins, dtype=bool) if callable_mask is None else callable_mask
+    arms = _chromosome_arms(chroms, starts, ends, callable_bins, centro_df, cfg.event_breadth_thresh)
+    wgd_cutoff = 0.45 * lengths.sum()
 
     # 1. Clone-level contiguous segment table + evidence metrics
     clone_seg_rows = []
-    clone_is_raw_wgd: Dict[str, bool] = {}
-    clone_is_true_wgd: Dict[str, bool] = {}
 
     for g, cname in enumerate(unique_clones):
         mask_c = clone_int == g
@@ -178,30 +231,8 @@ def classify_hccna_events(
         a_arr = clone_hap1[:, g]
         b_arr = clone_hap2[:, g]
 
-        # Check genome-wide DUP breadth & true tetraploid-like both-allele gain fraction
-        dup_bp = float(lengths[(a_arr + b_arr > 2) & (a_arr > 0) & (b_arr > 0)].sum())
-        both_ge2_bp = float(lengths[(a_arr >= 2) & (b_arr >= 2)].sum())
-        eval_genome_bp = float(lengths.sum())
-        denom_bp = eval_genome_bp if eval_genome_bp > 0 else total_genome_bp
-
-        raw_wgd = (dup_bp / denom_bp) >= cfg.event_breadth_thresh
-        # True WGD requires both alleles elevated (>=2|2) across a substantial portion (>=45%) of genome,
-        # preventing pure 2|1 triploid broad gains from being mislabeled WGD!
-        true_wgd = raw_wgd and ((both_ge2_bp / denom_bp) >= 0.45)
-        clone_is_raw_wgd[cname] = raw_wgd
-        clone_is_true_wgd[cname] = true_wgd
-
-        # Chromosome-level WCL / WCD breadths
-        chr_wcd: Dict[str, bool] = {}
-        chr_wcl: Dict[str, bool] = {}
-        for ch in np.unique(chroms):
-            ch_m = chroms == ch
-            ch_bp = float(lengths[ch_m].sum())
-            a_ch, b_ch = a_arr[ch_m], b_arr[ch_m]
-            wcd_bp = float(lengths[ch_m][(a_ch + b_ch > 2) & (a_ch > 0) & (b_ch > 0)].sum())
-            wcl_bp = float(lengths[ch_m][(a_ch == 0) | (b_ch == 0)].sum())
-            chr_wcd[ch] = (wcd_bp / max(ch_bp, 1.0)) >= cfg.event_breadth_thresh
-            chr_wcl[ch] = (wcl_bp / max(ch_bp, 1.0)) >= cfg.event_breadth_thresh
+        raw_wgd, breadths = _event_breadths(a_arr, b_arr, arms, lengths, cfg.event_breadth_thresh)
+        true_wgd = raw_wgd and lengths[(a_arr >= 2) & (b_arr >= 2)].sum() >= wgd_cutoff
 
         # Extract contiguous non-neutral segments per chromosome
         i = 0
@@ -225,28 +256,12 @@ def classify_hccna_events(
             a_val, b_val = int(a_arr[i]), int(b_arr[i])
             val_str = f"{a_val}|{b_val}"
 
-            if ch in centro_df.index:
-                p_end = int(centro_df.loc[ch, "p_arm_end"])
-                q_start = int(centro_df.loc[ch, "q_arm_start"])
-                chr_len = int(centro_df.loc[ch, "chrom_length"])
-            else:
-                p_end, q_start, chr_len = e_bp // 2, e_bp // 2 + 1, e_bp
-
-            base_t = _arm_cnv_type(a_val, b_val, s_bp, e_bp, p_end, q_start, chr_len)
+            state_type = _base_cnv_type(a_val, b_val)
+            base_t, chr_t, raw_t = _promote_event(
+                state_type, i, j, s_bp, e_bp, arms[ch], breadths[ch], raw_wgd,
+            )
             sz = _classify_size_bp(seg_len, cfg.small_event_bp, cfg.mid_event_bp)
-
-            # Promote to chromosome / genome broad category when breadth criteria hold
-            raw_t = base_t
-            raw_sz = sz
-            if raw_wgd and base_t in ("DUP", "ARM-DUP"):
-                raw_t = "WGD"
-                raw_sz = "broad"
-            elif chr_wcd[ch] and base_t in ("DUP", "ARM-DUP"):
-                raw_t = "WCD"
-                raw_sz = "broad"
-            elif chr_wcl[ch] and base_t in ("DEL", "CNL_LOH", "CNN_LOH", "CNG_LOH", "ARM-DEL"):
-                raw_t = "WCL"
-                raw_sz = "broad"
+            raw_sz = "broad" if raw_t in ("WGD", "WCD", "WCL") else sz
 
             # M4 Evidence calibration & QC flag
             snp_reads = float(c_N[i:j].sum())
@@ -261,7 +276,7 @@ def classify_hccna_events(
                 qc_flags.append("PLOIDY_AMBIGUOUS")
                 conf = min(conf, 0.65)
 
-            if base_t in ("CNL_LOH", "CNN_LOH", "CNG_LOH"):
+            if state_type in ("CNL_LOH", "CNN_LOH", "CNG_LOH"):
                 if snp_reads < cfg.min_loh_snp_reads_clone:
                     qc_flags.append("LOW_SNP_SUPPORT")
                     conf = min(conf, 0.30)
@@ -281,7 +296,7 @@ def classify_hccna_events(
                 qc_flags.append("NON_WGD_BROAD_GAIN")
                 conf = min(conf, 0.55)
                 if cfg.filter_events:
-                    filt_t = "WCD" if chr_wcd[ch] else base_t
+                    filt_t = chr_t
 
             if a_val != b_val and p_conf < 0.35:
                 qc_flags.append("PHASE_UNCERTAIN")
@@ -327,6 +342,8 @@ def classify_hccna_events(
         a_c = cell_hap1[:, c_idx]
         b_c = cell_hap2[:, c_idx]
 
+        raw_wgd, breadths = _event_breadths(a_c, b_c, arms, lengths, cfg.event_breadth_thresh)
+
         # Fast vectorized run-length boundary detection per cell!
         diff_break = np.zeros(n_bins, dtype=bool)
         diff_break[0] = True
@@ -348,13 +365,11 @@ def classify_hccna_events(
             seg_str = f"{ch}:{s_bp}-{e_bp}"
             sz = _classify_size_bp(e_bp - s_bp + 1, cfg.small_event_bp, cfg.mid_event_bp)
             val_str = f"{a_v}|{b_v}"
-            if ch in centro_df.index:
-                p_end = int(centro_df.loc[ch, "p_arm_end"])
-                q_start = int(centro_df.loc[ch, "q_arm_start"])
-                chr_len = int(centro_df.loc[ch, "chrom_length"])
-            else:
-                p_end, q_start, chr_len = e_bp // 2, e_bp // 2 + 1, e_bp
-            tp = _arm_cnv_type(a_v, b_v, s_bp, e_bp, p_end, q_start, chr_len)
+            _, _, tp = _promote_event(
+                _base_cnv_type(a_v, b_v), i, j, s_bp, e_bp, arms[ch], breadths[ch], raw_wgd,
+            )
+            if tp in ("WGD", "WCD", "WCL"):
+                sz = "broad"
             cell_seg_rows.append(
                 {
                     "cell": cell_id,

@@ -15,8 +15,8 @@ from .evaluator import evaluate_result_against_gt
 from .io.hcbench_export import export_result_for_hcbench
 from .io.matrix_io import load_matrix_dir, save_matrix_dir
 
-_ALIGNMENT_DEFAULTS = {"block_size": 50_000, "min_mapq": 20, "min_baseq": 15}
-_BARCODE_DEFAULTS = {"barcode_tag": "CB", "cell_barcodes": None, "min_cell_reads": 10_000}
+_ALIGNMENT_DEFAULTS = {"block_size": 50_000, "min_mapq": 20, "min_baseq": 15, "min_cell_reads": 0}
+_BARCODE_DEFAULTS = {"barcode_tag": "CB", "cell_barcodes": None}
 
 
 def _info(_args: argparse.Namespace) -> None:
@@ -112,7 +112,7 @@ def _call(args: argparse.Namespace) -> None:
 
         options = {name: getattr(args, name) for name in (
             "genome", "bin_size", "block_size", "chroms", "vcf_sample", "ref_fasta",
-            "min_mapq", "min_baseq", "normal_bam", "normal_cells", "cohort_relative",
+            "min_mapq", "min_baseq", "min_cell_reads", "normal_bam", "normal_cells", "cohort_relative",
         )}
         if args.bam_dir is not None:
             data = extract_from_bam_dir(args.bam_dir, args.phased_vcf, n_jobs=args.threads, **options)
@@ -156,7 +156,7 @@ def _preflight_call(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         return
 
     if barcode_given and args.barcoded_bam is None:
-        parser.error("--barcode-tag, --cell-barcodes, and --min-cell-reads require --barcoded-bam")
+        parser.error("--barcode-tag and --cell-barcodes require --barcoded-bam")
     if args.phased_vcf is None:
         parser.error("alignment inputs require --phased-vcf")
     if not reference_given:
@@ -200,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
     alignment.add_argument("--ref-fasta", type=Path, help="Reference FASTA for CRAM decoding")
     alignment.add_argument("--min-mapq", type=_nonnegative_int, help="Minimum mapping quality (default 20)")
     alignment.add_argument("--min-baseq", type=_nonnegative_int, help="Minimum base quality (default 15)")
+    alignment.add_argument("--min-cell-reads", type=_nonnegative_int,
+                           help="Minimum eligible alignments per cell (default 0)")
     alignment.add_argument("--save-matrices", type=Path, metavar="DIR", help="Save extracted matrix TSVs")
 
     reference = call.add_mutually_exclusive_group()
@@ -210,7 +212,6 @@ def main(argv: list[str] | None = None) -> int:
     barcodes = call.add_argument_group("barcoded alignment options")
     barcodes.add_argument("--barcode-tag", help="SAM string tag containing the barcode (default CB)")
     barcodes.add_argument("--cell-barcodes", type=Path, help="Whitelist of full barcode strings, one per line")
-    barcodes.add_argument("--min-cell-reads", type=_nonnegative_int, help="Discovery threshold (default 10000)")
 
     args = parser.parse_args(argv)
     if args.command == "call":

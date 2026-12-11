@@ -90,6 +90,7 @@ def test_ps_runs_desert_tiles_and_terminal_bin_roundtrip(tmp_path):
     assert data.regions == ["chr1:1-10", "chr1:11-20", "chr1:21-21"]
     assert data.block_regions == ["chr1:1-1", "chr1:2-2", "chr1:3-3", "chr1:6-10",
                                   "chr1:11-15", "chr1:16-20", "chr1:21-21"]
+    assert data.block_phase_sets == ["A", "B", "A", None, "__default__", None, "__default__"]
     np.testing.assert_array_equal(data.block_to_bin, [0, 0, 0, 0, 1, 1, 2])
     np.testing.assert_array_equal(data.raw_counts[:, 0], [2, 0, 1])
     np.testing.assert_array_equal(data.block_A[:, 0], [1, 0, 1, 0, 0, 0, 0])
@@ -104,6 +105,7 @@ def test_ps_runs_desert_tiles_and_terminal_bin_roundtrip(tmp_path):
     loaded = load_matrix_dir(out)
     assert loaded.regions == data.regions
     assert loaded.block_regions == data.block_regions
+    assert loaded.block_phase_sets == data.block_phase_sets
     assert loaded.cell_names == data.cell_names
     for attr in ("rdr", "block_A", "block_B", "block_to_bin", "raw_counts", "normal_ref_counts"):
         np.testing.assert_array_equal(getattr(loaded, attr), getattr(data, attr))

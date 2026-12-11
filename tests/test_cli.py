@@ -219,7 +219,7 @@ def test_call_from_alignments(sparse_alignments, tmp_path, input_mode, reference
     (("--matrix-dir", "missing", "--min-mapq", "20"), "incompatible with --matrix-dir"),
     (("--matrix-dir", "missing", "--save-matrices", "unused"), "incompatible with --matrix-dir"),
     (("--bam-dir", "missing", "--barcode-tag", "CB"), "require --barcoded-bam"),
-    (("--bam-manifest", "missing", "--min-cell-reads", "10000"), "require --barcoded-bam"),
+    (("--matrix-dir", "missing", "--min-cell-reads", "10000"), "incompatible with --matrix-dir"),
     (("--bam-dir", "missing", "--phased-vcf", "absent"), "require one of --normal-bam"),
     (("--bam-dir", "missing", "--phased-vcf", "absent", "--cohort-relative", "--normal-bam", "absent"),
      "not allowed with argument"),

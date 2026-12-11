@@ -81,7 +81,7 @@ cnaseek call \
   --save-matrices "$run/matrices" --outdir "$run/calls"
 ```
 
-Without a whitelist, CNASeek first counts eligible alignments per barcode on selected autosomes and then allocates matrices for barcodes that reach `--min-cell-reads` (default `10000`). The second pass collects depth and alleles. If you have verified diploid cell IDs, you can use `--normal-cells` as the reference. `--cohort-relative` is an explicit fallback that pools library-normalized cohort profiles and can attenuate shared CNAs. Each alignment run records its reference mode in `run_metadata.json`.
+Without a whitelist, CNASeek first counts eligible alignments per barcode on selected autosomes and then allocates matrices for barcodes that reach `--min-cell-reads`. The second pass collects depth and alleles. The threshold defaults to `0` and also applies to whitelisted barcodes, BAM directories, and BAM manifests. If you have verified diploid cell IDs, you can use `--normal-cells` as the reference. At least one designated normal must pass the filter. `--cohort-relative` pools library-normalized cohort profiles and can attenuate shared CNAs. Each alignment run records its reference mode in `run_metadata.json`.
 
 ## Counting and memory
 
