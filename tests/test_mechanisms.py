@@ -395,6 +395,7 @@ def _call_with_known_clones(bin_df, raw, bin_A, bin_B, clone_int, normal_ref, bo
     return call_copy_numbers_m3(
         rdr, bin_A, bin_B, raw, segments, np.array(clone_names)[clone_int], clone_int,
         clone_names, normal_cells, normal_clones, bin_df, cfg, normal_ref_counts=normal_ref,
+        verified_normals=normal_cells,
     )
 
 

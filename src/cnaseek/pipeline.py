@@ -27,7 +27,7 @@ from .phasing import (
     local_phasing_m1,
     local_phasing_v0,
 )
-from .segmentation import Segment, segment_genome_m2, segment_genome_v0
+from .segmentation import Segment, segment_clones_m2, segment_genome_m2, segment_genome_v0
 
 
 @dataclass
@@ -43,6 +43,8 @@ class CNASeekInput:
     raw_counts: Optional[np.ndarray] = None       # (n_bins, n_cells) raw per-bin read counts
     normal_ref_counts: Optional[np.ndarray] = None  # (n_bins,) matched/pseudo normal reference counts
     block_regions: Optional[List[str]] = None     # (n_blocks,) 1-based inclusive block labels
+    known_normal_cells: Optional[List[str]] = None
+    reference_mode: Optional[str] = None
 
 
 @dataclass
@@ -60,6 +62,8 @@ class CNASeekResult:
     classification: ClassificationOutput
     elapsed_sec: float
     peak_memory_mb: float  # Peak traced allocations in the parent process, in MiB.
+    known_normal_cells: Optional[List[str]] = None
+    reference_mode: Optional[str] = None
 
     def to_haplotype_combined_df(self, use_filtered_events: Optional[bool] = None) -> pd.DataFrame:
         """Return region x cell DataFrame with 'hap1|hap2' strings matching HCBench."""
@@ -196,6 +200,13 @@ class CNASeekPipeline:
             max_window_bins=cfg.max_window_bins,
         )
 
+        verified_normals = None
+        if data.known_normal_cells is not None:
+            unknown = set(data.known_normal_cells) - set(data.cell_names)
+            if unknown:
+                raise ValueError(f"Unknown verified normal cells: {sorted(unknown)}")
+            verified_normals = np.isin(data.cell_names, data.known_normal_cells)
+
         # --- Phasing + Clustering stage (V0 sequential vs M1 cluster-first closed loop) ---
         if not cfg.cluster_first:
             # Original V0 pipeline order: Local Phasing -> Global Phasing -> Ward Clustering
@@ -220,6 +231,7 @@ class CNASeekPipeline:
                 bin_A=phasing_out.bin_A,
                 bin_B=phasing_out.bin_B,
                 cfg=cfg,
+                verified_normals=verified_normals,
             )
         else:
             # M1 Closed-Loop Order:
@@ -236,6 +248,7 @@ class CNASeekPipeline:
                 normal_ref_counts=data.normal_ref_counts,
                 windows=windows,
                 cfg=cfg,
+                verified_normals=verified_normals,
             )
             # 3) Clone-pooled precision-weighted global chromosome phasing (2-state Viterbi)
             if cfg.use_weighted_global_phasing:
@@ -263,15 +276,24 @@ class CNASeekPipeline:
                 normal_ref_counts=data.normal_ref_counts,
                 windows=windows,
                 cfg=cfg,
+                verified_normals=verified_normals,
             )
 
-        # --- Segmentation stage (V0 O(m^2 K_max) DP vs M2 linear-time multi-channel PELT) ---
+        # --- Segmentation stage (V0 O(m^2 K_max) DP vs M2 candidate-set multichannel DP) ---
         norm_clone_mask = np.array(
             [clustering_out.normal_clones.get(c, False) for c in clustering_out.unique_clones],
             dtype=bool,
         )
+        callable_mask = None
+        if cfg.use_pelt_segmentation or cfg.use_joint_ploidy or cfg.detect_clonal_homdel:
+            callable_mask = compute_callable_bin_mask(
+                data.rdr, data.raw_counts, data.normal_ref_counts, clustering_out.clone_int,
+                clustering_out.unique_clones, clustering_out.normal_clones, cfg,
+            )
+        clone_segments = None
         if cfg.use_pelt_segmentation:
-            segments = segment_genome_m2(
+            segment_m2 = segment_clones_m2 if cfg.use_per_clone_segmentation else segment_genome_m2
+            m2_segments = segment_m2(
                 rdr=data.rdr,
                 bin_A=phasing_out.bin_A,
                 bin_B=phasing_out.bin_B,
@@ -280,7 +302,12 @@ class CNASeekPipeline:
                 normal_clones_mask=norm_clone_mask,
                 bin_df=bin_df,
                 cfg=cfg,
+                callable_mask=callable_mask,
             )
+            if cfg.use_per_clone_segmentation:
+                clone_segments, segments = m2_segments
+            else:
+                segments = m2_segments
         else:
             segments = segment_genome_v0(
                 phi1=phasing_out.phi1,
@@ -307,19 +334,11 @@ class CNASeekPipeline:
                 bin_df=bin_df,
                 cfg=cfg,
                 normal_ref_counts=data.normal_ref_counts,
+                callable_mask=callable_mask,
+                verified_normals=verified_normals,
+                clone_segments=clone_segments,
             )
         else:
-            callable_mask = None
-            if cfg.detect_clonal_homdel:
-                callable_mask = compute_callable_bin_mask(
-                    data.rdr,
-                    data.raw_counts,
-                    data.normal_ref_counts,
-                    clustering_out.clone_int,
-                    clustering_out.unique_clones,
-                    clustering_out.normal_clones,
-                    cfg,
-                )
             cn_out = call_copy_numbers_v0(
                 phi1=phasing_out.phi1,
                 phi2=phasing_out.phi2,
@@ -332,7 +351,12 @@ class CNASeekPipeline:
                 cfg=cfg,
                 callable_mask=callable_mask,
             )
-            if callable_mask is not None:
+            if verified_normals is not None and verified_normals.any():
+                cn_out.cell_hap1[:, verified_normals] = 1
+                cn_out.cell_hap2[:, verified_normals] = 1
+                cn_out.clone_hap1[:, norm_clone_mask] = 1
+                cn_out.clone_hap2[:, norm_clone_mask] = 1
+            if cfg.detect_clonal_homdel and callable_mask is not None:
                 chroms = bin_df["chrom"].to_numpy()
                 for g, cname in enumerate(clustering_out.unique_clones):
                     if clustering_out.normal_clones.get(cname, False):
@@ -401,5 +425,7 @@ class CNASeekPipeline:
             cn=cn_out,
             classification=cls_out,
             elapsed_sec=elapsed,
+            known_normal_cells=data.known_normal_cells,
+            reference_mode=data.reference_mode,
             peak_memory_mb=peak_bytes / (1024.0 * 1024.0),
         )

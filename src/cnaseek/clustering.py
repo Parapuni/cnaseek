@@ -1,9 +1,10 @@
 """Cell-to-clone clustering modules (V0 4-metric Ward baseline and M1b K=1-capable weighted clustering)."""
 
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
+from scipy.special import logsumexp
 from sklearn.metrics import calinski_harabasz_score, silhouette_score
 from sklearn.decomposition import TruncatedSVD
 
@@ -25,8 +26,8 @@ class ClusteringOutput:
 
 
 def detect_normal_cells(
-    raw_counts: np.ndarray,
-    normal_ref_counts: np.ndarray,
+    raw_counts: Optional[np.ndarray],
+    normal_ref_counts: Optional[np.ndarray],
     rdr: np.ndarray,
     bin_A: np.ndarray,
     bin_B: np.ndarray,
@@ -105,12 +106,13 @@ def _minmax_norm(arr: np.ndarray) -> np.ndarray:
 def cluster_cells_v0(
     phi1: np.ndarray,
     phi2: np.ndarray,
-    raw_counts: np.ndarray,
-    normal_ref_counts: np.ndarray,
+    raw_counts: Optional[np.ndarray],
+    normal_ref_counts: Optional[np.ndarray],
     rdr: np.ndarray,
     bin_A: np.ndarray,
     bin_B: np.ndarray,
     cfg: CNASeekConfig,
+    verified_normals: Optional[np.ndarray] = None,
 ) -> ClusteringOutput:
     """
     Original CNASeek Step 6:
@@ -118,9 +120,28 @@ def cluster_cells_v0(
     - Evaluates K in {2, ..., K_max} (never K=1!) via weighted CH + Silhouette + MergeGap + RelGap.
     """
     n_cells = phi1.shape[1]
-    normal_cells = detect_normal_cells(
-        raw_counts, normal_ref_counts, rdr, bin_A, bin_B, cfg, use_allelic_check=False
-    )
+    if verified_normals is not None and verified_normals.any():
+        tumor = ~verified_normals
+        clone_int = np.zeros(n_cells, dtype=int)
+        confidence = np.ones(n_cells)
+        names = ["normal"]
+        if tumor.any():
+            sub = cluster_cells_v0(
+                phi1[:, tumor], phi2[:, tumor], None, normal_ref_counts,
+                rdr[:, tumor], bin_A[:, tumor], bin_B[:, tumor], cfg,
+            )
+            clone_int[tumor] = sub.clone_int + 1
+            confidence[tumor] = sub.cell_confidence
+            names.extend(f"clone{i}" for i in range(1, sub.selected_k + 1))
+        return ClusteringOutput(
+            np.asarray(names, dtype=object)[clone_int], clone_int, names, verified_normals,
+            {name: name == "normal" for name in names}, len(names), confidence,
+        )
+    normal_cells = verified_normals
+    if normal_cells is None:
+        normal_cells = detect_normal_cells(
+            raw_counts, normal_ref_counts, rdr, bin_A, bin_B, cfg, use_allelic_check=False,
+        )
 
     if n_cells <= 2:
         c_ids = np.array(["clone1"] * n_cells, dtype=object)
@@ -313,14 +334,66 @@ def _merge_tiny_clusters(X: np.ndarray, lbl: np.ndarray, min_cells: int) -> np.n
     return inv + 1
 
 
+def _split_flat_library_sizes(lib_sizes: np.ndarray, min_clone_cells: int) -> np.ndarray:
+    """Return upper-mixture membership when log libraries support two distinct modes."""
+    upper = np.zeros(len(lib_sizes), dtype=bool)
+    valid = lib_sizes > 0
+    x = np.log(lib_sizes[valid])
+    n = len(x)
+    if n < max(2, 2 * min_clone_cells):
+        return upper
+
+    variance_floor = 0.05**2
+    variance = max(float(np.var(x)), variance_floor)
+    ll_one = -0.5 * np.sum(np.log(2.0 * np.pi * variance) + (x - x.mean())**2 / variance)
+    best_ll = -np.inf
+    best_means = best_density = None
+    for q in (0.15, 0.30, 0.50, 0.70, 0.85):
+        # Start at several empirical splits to handle unbalanced clone sizes.
+        low = x <= np.quantile(x, q)
+        if low.all() or not low.any():
+            continue
+        means = np.array([x[low].mean(), x[~low].mean()])
+        variances = np.full(2, variance)
+        weights = np.array([low.mean(), (~low).mean()])
+        last_ll = -np.inf
+        for _ in range(100):
+            log_density = np.log(weights) - 0.5 * (
+                np.log(2.0 * np.pi * variances) + (x[:, None] - means)**2 / variances
+            )
+            log_total = logsumexp(log_density, axis=1)
+            ll = float(log_total.sum())
+            if ll - last_ll < 1e-8:
+                break
+            last_ll = ll
+            responsibility = np.exp(log_density - log_total[:, None])
+            mass = np.maximum(responsibility.sum(axis=0), 1e-12)
+            means = (responsibility * x[:, None]).sum(axis=0) / mass
+            variances = np.maximum(
+                (responsibility * (x[:, None] - means)**2).sum(axis=0) / mass, variance_floor,
+            )
+            weights = mass / mass.sum()
+        if ll > best_ll:
+            best_ll, best_means, best_density = ll, means, log_density
+
+    if best_means is None or 2.0 * (best_ll - ll_one) <= 3.0 * np.log(n) + 6.0:
+        return upper
+    hi = np.argmax(best_means)
+    members = np.argmax(best_density, axis=1) == hi
+    if np.ptp(best_means) >= np.log(1.50) and min(members.sum(), (~members).sum()) >= min_clone_cells:
+        upper[valid] = members
+    return upper
+
+
 def cluster_cells_m1(
     rdr: np.ndarray,
     bin_A: np.ndarray,
     bin_B: np.ndarray,
-    raw_counts: np.ndarray,
-    normal_ref_counts: np.ndarray,
+    raw_counts: Optional[np.ndarray],
+    normal_ref_counts: Optional[np.ndarray],
     windows: AdaptiveWindowSet,
     cfg: CNASeekConfig,
+    verified_normals: Optional[np.ndarray] = None,
 ) -> ClusteringOutput:
     """
     M1b Uncertainty-Weighted, K=1-Capable Cell Clustering:
@@ -331,32 +404,26 @@ def cluster_cells_m1(
        protecting rare subclones (>= min_clone_cells) while absorbing single-cell noise outliers.
     """
     n_cells = rdr.shape[1]
-    flat_balanced = detect_normal_cells(
-        raw_counts, normal_ref_counts, rdr, bin_A, bin_B, cfg, use_allelic_check=True
-    )
-
-    # Separate diploid normal (1|1) from pure flat-balanced WGD (2|2) when raw library depths
-    # exhibit a clear ~2x DNA-content mode split among flat-RDR balanced cells!
     pure_wgd_cells = np.zeros(n_cells, dtype=bool)
-    normal_cells = flat_balanced.copy()
-    if raw_counts is not None and int(np.sum(flat_balanced)) >= 2 * max(2, cfg.min_clone_cells):
-        lib_fb = np.sum(raw_counts[:, flat_balanced], axis=0).astype(float)
-        base_lib = float(np.percentile(lib_fb, 20))
-        if base_lib > 0:
-            all_lib = np.sum(raw_counts, axis=0).astype(float)
-            cand_wgd = flat_balanced & (all_lib > 1.55 * base_lib)
-            cand_norm = flat_balanced & ~cand_wgd
-            if int(np.sum(cand_wgd)) >= cfg.min_clone_cells and int(np.sum(cand_norm)) >= max(2, cfg.min_clone_cells // 2):
-                pure_wgd_cells = cand_wgd
-                normal_cells = cand_norm
+    if verified_normals is not None:
+        normal_cells = verified_normals.copy()
+    else:
+        normal_cells = detect_normal_cells(
+            raw_counts, normal_ref_counts, rdr, bin_A, bin_B, cfg, use_allelic_check=True,
+        )
+        if raw_counts is not None:
+            pure_wgd_cells[normal_cells] = _split_flat_library_sizes(
+                raw_counts[:, normal_cells].sum(axis=0), cfg.min_clone_cells,
+            )
+            normal_cells &= ~pure_wgd_cells
 
     n_norm = int(np.sum(normal_cells))
-    has_normal_group = n_norm >= max(2, cfg.min_clone_cells // 2)
-    has_pure_wgd_group = int(np.sum(pure_wgd_cells)) >= cfg.min_clone_cells
-    # Absorb a handful of outlier "tumor" cells into the normal group when they cannot form a clone
-    if has_normal_group and not has_pure_wgd_group and 0 < int(np.sum(~normal_cells)) < cfg.min_clone_cells:
-        normal_cells = np.ones(n_cells, dtype=bool)
-        n_norm = n_cells
+    has_normal_group = n_norm > 0 if verified_normals is not None else n_norm >= max(2, cfg.min_clone_cells // 2)
+    has_pure_wgd_group = pure_wgd_cells.any()
+    # An inferred normal group can absorb isolated low-confidence outliers.
+    if (verified_normals is None and has_normal_group and not has_pure_wgd_group
+            and 0 < n_cells - n_norm < cfg.min_clone_cells):
+        normal_cells[:] = True
     tumor_mask = ~(normal_cells | pure_wgd_cells) if has_normal_group else ~pure_wgd_cells
     n_tumor = int(np.sum(tumor_mask))
 

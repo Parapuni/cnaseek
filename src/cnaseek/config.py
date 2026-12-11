@@ -43,7 +43,7 @@ class CNASeekConfig:
     metric_weights: Tuple[float, float, float, float] = (0.3, 0.3, 0.2, 0.2)
 
     # --- Module M2: Pruned multi-channel clone segmentation & cell-private scan ---
-    use_pelt_segmentation: bool = True   # True: exact linear-time weighted RDR+BAF PELT; False: V0 intra-inter DP
+    use_pelt_segmentation: bool = True   # True: candidate-set RDR+BAF DP; False: V0 intra-inter DP
     seg_penalty_scale: float = 3.2       # BIC-like breakpoint penalty multiplier for clone PELT
     baf_channel_weight: float = 2.2      # Weight of allelic channel relative to RDR channel in segmentation
     v0_seg_kmax: int = 10                # Max segments per chromosome for V0 O(m^2 K_max) DP
@@ -60,8 +60,16 @@ class CNASeekConfig:
     v0_peak_mode: str = "leftmost"       # "leftmost" or "highest" for V0 baseline estimation
     min_ploidy: float = 1.3
     max_ploidy: float = 6.5
-    ploidy_parsimony_prior: float = 0.035  # Mild preference for simpler integer ploidy when likelihoods tie
+    ploidy_state_penalty: float = 2.0    # MDL cost per distinct haplotype state
+    ploidy_occam_scale: float = 0.85    # Lattice-density cost per effective 50 Mb domain
+    ploidy_parsimony_prior: float = 1e-4  # Lower ploidy wins numerical evidence ties
     use_library_size_prior: bool = False   # Keep False by default for strict RDR+BAF fairness
+
+    use_tree_ploidy_coupling: bool = True
+    auto_resolve_flat_wgd: bool = True   # Use library sizes for flat clones with calibrated normals
+    ploidy_lock_margin: float = 12.0     # Penalized score units over competing modes
+    tree_edit_penalty: float = 0.25     # Log-likelihood units per allele copy per contiguous edit
+    tree_wgd_penalty: float = 1.5       # Log-likelihood units per WGD event
 
     # --- Module M4: Evidence-aware 11-class hcCNA event filtering ---
     filter_events: bool = True           # Apply statistical SNP/phase/ploidy filters to produce filtered_tag
@@ -82,6 +90,10 @@ class CNASeekConfig:
     # Maximum worker processes for supported stages.
     n_jobs: int = 1
 
+    # M2 clone-local breakpoints and M3 fixed-ploidy state smoothing.
+    use_per_clone_segmentation: bool = True
+    segment_viterbi_penalty: float = 1.5  # Log-likelihood cost per state switch
+
     def __post_init__(self) -> None:
         validate_n_jobs(self.n_jobs)
 
@@ -96,9 +108,13 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             use_weighted_global_phasing=False,
             allow_k1=False,
             use_pelt_segmentation=False,
+            use_per_clone_segmentation=False,
+            segment_viterbi_penalty=0.0,
             scan_cell_private=False,
             detect_clonal_homdel=False,
             use_joint_ploidy=False,
+            use_tree_ploidy_coupling=False,
+            auto_resolve_flat_wgd=False,
             filter_events=False,
         )
     elif preset == "+M1":
@@ -109,9 +125,13 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             use_weighted_global_phasing=True,
             allow_k1=True,
             use_pelt_segmentation=False,
+            use_per_clone_segmentation=False,
+            segment_viterbi_penalty=0.0,
             scan_cell_private=False,
             detect_clonal_homdel=False,
             use_joint_ploidy=False,
+            use_tree_ploidy_coupling=False,
+            auto_resolve_flat_wgd=False,
             filter_events=False,
         )
     elif preset == "+M1+M2":
@@ -122,9 +142,12 @@ def get_preset_config(preset: str = "Full_v2", **overrides) -> CNASeekConfig:
             use_weighted_global_phasing=True,
             allow_k1=True,
             use_pelt_segmentation=True,
+            segment_viterbi_penalty=0.0,
             scan_cell_private=True,
             detect_clonal_homdel=True,
             use_joint_ploidy=False,
+            use_tree_ploidy_coupling=False,
+            auto_resolve_flat_wgd=False,
             filter_events=False,
         )
     elif preset == "+M1+M2+M3":

@@ -274,7 +274,7 @@ def test_matrix_save_overwrite_and_rename_rollback(tmp_path, monkeypatch):
     for name in ("rdr", "allele_A", "allele_B", "raw_counts", "normal_ref"):
         (out / f"{name}.csv").write_text("stale", encoding="utf-8")
     (out / "notes.txt").write_text("preserve", encoding="utf-8")
-    reduced = replace(data, raw_counts=None, normal_ref_counts=None)
+    reduced = replace(data, raw_counts=None, normal_ref_counts=None, reference_mode=None)
     with pytest.raises(FileExistsError):
         save_matrix_dir(reduced, out)
     before = {entry.name: entry.read_bytes() for entry in out.iterdir()}

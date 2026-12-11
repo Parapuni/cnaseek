@@ -667,8 +667,10 @@ def _extract(
         raise ValueError("No usable allele observations across retained cells")
 
     if normal_path is None:
+        reference_mode = "normal_cells" if designated is not None else "cohort_relative"
         reference = _pooled_reference(raw, cells, designated)
     else:
+        reference_mode = "matched_normal"
         normal_depth = np.zeros((len(regions), 1), dtype=np.int64)
         with closing(_eligible_reads(
             normal_reader, normal_path, normal_sq, selected, min_mapq,
@@ -681,6 +683,8 @@ def _extract(
         regions=regions, cell_names=cells, rdr=CNASeekPipeline.compute_rdr_from_counts(raw, reference),
         block_A=allele_a, block_B=allele_b, block_to_bin=mapping, raw_counts=raw,
         normal_ref_counts=reference, block_regions=block_regions,
+        known_normal_cells=designated,
+        reference_mode=reference_mode,
     )
 
 

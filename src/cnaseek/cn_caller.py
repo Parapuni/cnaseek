@@ -1,14 +1,19 @@
 """Haplotype-specific integer copy number inference (V0 peak rounding & M3 joint ploidy + M2b private scan)."""
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, replace
+from functools import partial
+from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
 
 from ._parallel import effective_workers, limit_worker_threads, run_bounded_pool
 from .config import CNASeekConfig
-from .segmentation import Segment, _chromosome_spans, _pelt_weighted_multichannel
+from ._ploidy_tree import PloidyMode, _resolve_tree_coherent_ploidies
+from .segmentation import (
+    Segment, _chromosome_spans, _pelt_weighted_multichannel,
+    estimate_spatial_rdr_covariance, segment_mean_variance,
+)
 
 
 @dataclass
@@ -301,127 +306,207 @@ def _build_state_table(max_cn: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray,
     return a_vec, b_vec, t_vec, p_vec
 
 
-def _infer_clone_joint_ploidy_and_cn(
+def _rdr_log_likelihood(
+    seg_rdr: np.ndarray, totals: np.ndarray, ploidy: float, variance: np.ndarray,
+) -> np.ndarray:
+    """Gaussian relative log likelihood in normalized RDR units."""
+    return -0.5 * (seg_rdr[:, None] - totals[None, :] / ploidy)**2 / variance[:, None]
+
+
+def _rank_ploidy_modes(modes: list[PloidyMode]) -> list[PloidyMode]:
+    return sorted(modes, key=lambda m: (round(m.score, 9), m.tie_break), reverse=True)
+
+
+def _segment_baf_log_likelihood(seg_A, seg_B, seg_mb, p_vec):
+    n_snp = seg_A + seg_B
+    n_cap = np.minimum(0.55 * n_snp, 30.0 + 45.0 * seg_mb)
+    eff_scale = n_cap / np.maximum(n_snp, 1.0)
+    a_eff, b_eff = seg_A * eff_scale, seg_B * eff_scale
+    p_hat = np.full(len(n_snp), 0.5)
+    np.divide(seg_B, n_snp, out=p_hat, where=n_snp > 0)
+    p_hat = np.clip(p_hat, 0.012, 0.988)
+    null = a_eff * np.log1p(-p_hat) + b_eff * np.log(p_hat)
+    return a_eff[:, None] * np.log1p(-p_vec) + b_eff[:, None] * np.log(p_vec) - null[:, None]
+
+
+def _potts_viterbi(log_likelihood: np.ndarray, penalty: float) -> np.ndarray:
+    """Maximize emission scores minus a uniform cost for each state switch."""
+    states = np.arange(log_likelihood.shape[1])
+    back = np.empty(log_likelihood.shape, dtype=int)
+    scores = log_likelihood[0]
+    for s, emission in enumerate(log_likelihood[1:], start=1):
+        best = int(np.argmax(scores))
+        switch = scores[best] - penalty
+        # For the best state itself, staying always beats its penalized score.
+        back[s] = np.where(switch > scores, best, states)
+        scores = emission + np.maximum(scores, switch)
+
+    path = np.empty(len(log_likelihood), dtype=int)
+    path[-1] = np.argmax(scores)
+    for s in range(len(path) - 1, 0, -1):
+        path[s - 1] = back[s, path[s]]
+    return path
+
+
+def _infer_clone_ploidy_modes(
     seg_rdr: np.ndarray,
     seg_A: np.ndarray,
     seg_B: np.ndarray,
-    seg_len: np.ndarray,
-    sigma_rdr: float,
-    is_normal: bool,
-    raw_lib_ratio: float,
+    seg_mb: np.ndarray,
+    variance: np.ndarray,
     cfg: CNASeekConfig,
     state_table: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-) -> Tuple[np.ndarray, np.ndarray, float, bool]:
-    """
-    M3 Multi-Candidate Ploidy & Integer Copy Number Joint Solver:
-    Evaluates candidate mean ploidies P in [min_ploidy, max_ploidy] jointly across all segments
-    using RDR Gaussian likelihood + overdispersion-adjusted allelic Binomial likelihood +
-    genome-wide RDR normalization self-consistency!
-    """
+    library: Optional[Tuple[float, float] | Callable[[], Optional[Tuple[float, float]]]] = None,
+    verified_library: bool = False,
+    *,
+    is_normal: bool = False,
+) -> tuple[list[PloidyMode], bool]:
+    """Refine data-likelihood peaks and rank them with scale aliases for joint inference."""
     a_vec, b_vec, t_vec, p_vec = state_table
-    log_p = np.log(p_vec)
-    log_1mp = np.log(1.0 - p_vec)
-    # Mild biological tie-break prior: when SNP counts are 0 (SNP desert), prefer balanced states
-    # (e.g. 1|1 over 0|2!) instead of arbitrary lexicographic order!
-    state_prior = -0.02 * np.abs(a_vec - b_vec) - 0.005 * (np.abs(a_vec - 1) + np.abs(b_vec - 1))
+    genome_mb = float(seg_mb.sum())
+    n_eff_dom = max(4.0, genome_mb / 50.0)
+    seg_w = seg_mb / genome_mb
+    target_r = float(seg_w @ seg_rdr)
+    ll_baf = _segment_baf_log_likelihood(seg_A, seg_B, seg_mb, p_vec)
+    desert = np.flatnonzero(seg_A + seg_B == 0)
+    balance = -1e-4 * np.abs(a_vec - b_vec)
+    log_inlier = np.log(0.98)
+    log_outlier = np.log(0.02) - np.maximum(6.0, 3.0 * seg_mb)
+    evaluated: dict[float, tuple[PloidyMode, np.ndarray, np.ndarray]] = {}
 
-    total_bins = float(np.sum(seg_len))
-    seg_w = seg_len / max(total_bins, 1.0)
-    eff_len = seg_len / (1.0 + 0.20 * np.minimum(seg_len, 20.0))
-
-    # Conditional on SNP depth N_seg, allelic reads (A, B) are NOT correlated by WGA coverage waves
-    # (local amplification bias cancels out in B / (A + B)!). Use 0.55x overdispersion scaling for
-    # multi-SNP reads with a soft cap so 500-bin chromosomes tolerate minor ~1.5% mapping bias.
-    N_seg = seg_A + seg_B
-    n_cap = np.minimum(0.55 * N_seg, 750.0 + 2.0 * seg_len)
-    eff_scale = np.where(N_seg > 0, n_cap / np.maximum(N_seg, 1.0), 0.0)
-    A_eff = seg_A * eff_scale
-    B_eff = seg_B * eff_scale
-
-    # Precompute allelic log-likelihood matrix: shape (n_segs, n_states)
-    # Subtract null max per segment for numerical stability
-    p_hat = np.clip(np.where(N_seg > 0, seg_B / np.maximum(N_seg, 1.0), 0.5), 0.012, 0.988)
-    ll_baf_null = A_eff * np.log(1.0 - p_hat) + B_eff * np.log(p_hat)
-    ll_baf = (A_eff[:, None] * log_1mp[None, :] + B_eff[:, None] * log_p[None, :]) - ll_baf_null[:, None]
+    def score(ploidy: float) -> tuple[PloidyMode, np.ndarray, np.ndarray]:
+        if ploidy not in evaluated:
+            ll = _rdr_log_likelihood(seg_rdr, t_vec, ploidy, variance)
+            ll += ll_baf
+            selected = np.argmax(ll, axis=1)
+            best_ll = np.take_along_axis(ll, selected[:, None], axis=1).ravel()
+            inlier_ll = log_inlier + best_ll
+            mixture_ll = np.logaddexp(inlier_ll, log_outlier)
+            data_ll = float(mixture_ll.sum())
+            if desert.size:
+                # Among numerically equal likelihoods, choose the most balanced SNP-desert state.
+                desert_ll = ll[desert]
+                tied = desert_ll >= best_ll[desert, None] - 1e-12
+                selected[desert] = np.argmax(np.where(tied, balance, -np.inf), axis=1)
+            a_sel, b_sel, totals = a_vec[selected], b_vec[selected], t_vec[selected]
+            mean_cn = float(seg_w @ totals)
+            consistency = -0.08 * genome_mb * (mean_cn / ploidy - target_r)**2
+            n_states = np.count_nonzero(np.bincount(selected))
+            mdl_pen = (-cfg.ploidy_state_penalty * n_states
+                       - cfg.ploidy_occam_scale * n_eff_dom * np.log(max(1.0, ploidy / 2.0)))
+            evaluated[ploidy] = (PloidyMode(
+                ploidy, a_sel, b_sel, data_ll, consistency + mdl_pen,
+                -cfg.ploidy_parsimony_prior * ploidy,
+            ), totals, np.exp(inlier_ll - mixture_ll))
+        return evaluated[ploidy]
 
     if is_normal:
-        P_grid = np.array([2.0])
-    else:
-        # Fine grid of candidate mean ploidies + exact candidates implied by dominant segment RDR modes
-        P_grid = np.linspace(cfg.min_ploidy, cfg.max_ploidy, 209)
-        top_segs = np.argsort(-seg_len)[:5]
-        extra_P = []
-        for s_idx in top_segs:
-            xr = float(seg_rdr[s_idx])
-            if xr > 0.25:
-                for int_t in range(1, 7):
-                    cand_p = int_t / xr
-                    if cfg.min_ploidy <= cand_p <= cfg.max_ploidy:
-                        extra_P.append(cand_p)
-        if extra_P:
-            P_grid = np.unique(np.concatenate([P_grid, np.array(extra_P)]))
+        return [score(2.0)[0]], False
 
-    var_seg = max(sigma_rdr ** 2, 0.005)
-    best_score = -float("inf")
-    best_P = 2.0
-    best_states = np.zeros(len(seg_len), dtype=int)
-    scores_by_P = np.zeros(len(P_grid), dtype=float)
+    grid = np.linspace(cfg.min_ploidy, cfg.max_ploidy, 209)
+    dominant = seg_rdr[np.argsort(-seg_mb, kind="stable")[:5]]
+    implied = np.arange(1, 7)[:, None] / dominant[dominant > 0.25]
+    grid = np.unique(np.r_[grid, implied[(implied >= cfg.min_ploidy) & (implied <= cfg.max_ploidy)]])
+    grid_modes = [score(float(p))[0] for p in grid]
+    grid_data_ll = np.array([mode.data_ll for mode in grid_modes])
+    grid_scores = np.array([mode.score for mode in grid_modes])
+    peak_indices = []
+    for values in (grid_data_ll, grid_scores):
+        local = np.flatnonzero((values >= np.r_[-np.inf, values[:-1]]) &
+                               (values >= np.r_[values[1:], -np.inf]))
+        peak_indices.append(local[np.argsort(-values[local], kind="stable")[:12]])
+    peak_modes = []
+    for i in np.union1d(*peak_indices):
+        mode, totals, inlier_prob = score(float(grid[i]))
+        # Alternate the mixture's inlier probabilities with the weighted RDR
+        # optimum in 1/P, using observation likelihood alone for refinement.
+        for _ in range(8):
+            weights = inlier_prob / variance
+            denominator = float(np.sum(weights * totals * seg_rdr))
+            if denominator <= 0:
+                break
+            optimum = np.clip(np.sum(weights * totals**2) / denominator, cfg.min_ploidy, cfg.max_ploidy)
+            if abs(optimum - mode.ploidy) < 1e-12:
+                break
+            refined, new_totals, new_inlier_prob = score(float(optimum))
+            if refined.data_ll < mode.data_ll - 1e-12:
+                break
+            mode, totals, inlier_prob = refined, new_totals, new_inlier_prob
+        peak_modes.append(mode)
 
-    for idx_p, P in enumerate(P_grid):
-        # Measure RDR fit in copy-number units |P * seg_rdr - t|^2 / (4 * var_seg)!
-        # False ploidy doubling multiplies WGA noise squared-error by 4x automatically,
-        # whereas true WGD with odd post-WGD states (3|2, 2|1) avoids 0.5^2 = 0.25 half-integer crash + BAF crash!
-        cn_resid_sq = (P * seg_rdr[:, None] - t_vec[None, :]) ** 2
-        ll_rdr = -0.5 * eff_len[:, None] * cn_resid_sq / (4.0 * var_seg)
+    ranked = _rank_ploidy_modes(peak_modes)
+    top = ranked[0]
+    balanced = top.a == top.b
+    flat_frac = 0.0
+    if balanced.any():
+        dominant = np.argmax(np.bincount(top.a[balanced], weights=seg_mb[balanced]))
+        flat_frac = seg_w[balanced & (top.a == dominant)].sum()
+    is_flat_balanced = bool(flat_frac >= 0.92)
+    if not (cfg.use_library_size_prior or (cfg.auto_resolve_flat_wgd and verified_library and is_flat_balanced)):
+        library = None
+    if callable(library):
+        library = library()
 
-        total_ll_mat = ll_rdr + ll_baf + state_prior[None, :]  # (n_segs, n_states)
-        st_idx = np.argmax(total_ll_mat, axis=1)
-        seg_best_ll = total_ll_mat[np.arange(len(seg_len)), st_idx]
+    third = top.ploidy / 3.0
+    aliases = [score(third)[0]] if cfg.min_ploidy <= third <= cfg.max_ploidy else []
+    ambiguous = is_flat_balanced
+    retained = [top]
+    for scale in (0.5, 2.0):
+        target = top.ploidy * scale
+        if cfg.min_ploidy <= target <= cfg.max_ploidy:
+            exact = score(target)[0]
+            if scale == 2.0 and is_flat_balanced and library is not None:
+                retained.append(exact)
+            nearby = [mode for mode in ranked if abs(mode.ploidy - target) <= 0.20]
+            competitors = [exact, *nearby]
+            aliases.append(_rank_ploidy_modes(competitors)[0])
+            best_alias = max(competitors, key=lambda mode: mode.data_ll)
+            # Test the exact scale and the best observation fit on either side of it.
+            ambiguous = bool(ambiguous or min(abs(top.data_ll - exact.data_ll), abs(top.data_ll - best_alias.data_ll)) <= 2.5)
 
-        # Self-consistency: since RDR has genome-wide mean ~1.0, mean inferred total CN must match P!
-        mean_inferred_cn = float(np.sum(seg_w * t_vec[st_idx]))
-        consistency_pen = -30.0 * len(seg_len) * ((mean_inferred_cn - P) / P) ** 2
+    # Give scale aliases first claim on the four distinct slots.
+    for mode in [*aliases, *ranked]:
+        if all(abs(mode.ploidy - old.ploidy) >= 0.40 for old in retained):
+            retained.append(mode)
+        if len(retained) == 4:
+            break
 
-        # Tiny tie-break parsimony only when noiseless balanced states have 0 residual
-        use_lib = cfg.use_library_size_prior and raw_lib_ratio > 0
-        parsimony_pen = 0.0 if use_lib else -0.02 * float(np.sum(eff_len)) * max(0.0, P - 2.0)
+    if library is not None:
+        ratio, variance_library = library
+        for mode in retained:
+            mode.auxiliary_ll -= 0.5 * (ratio - np.log(mode.ploidy / 2.0))**2 / variance_library
+    return _rank_ploidy_modes(retained), ambiguous
 
-        # Optional library-size prior (OFF by default for strict normalized RDR+BAF fairness).
-        # In HCDSIM (and plate protocols with fixed per-genome coverage) reads scale with DNA content.
-        lib_pen = 0.0
-        if use_lib:
-            expected_P_from_lib = 2.0 * raw_lib_ratio
-            lib_pen = -0.5 * float(np.sum(eff_len)) * ((P - expected_P_from_lib) / expected_P_from_lib) ** 2
 
-        score = float(np.sum(seg_best_ll)) + consistency_pen + parsimony_pen + lib_pen
-        scores_by_P[idx_p] = score
-        if score > best_score:
-            best_score = score
-            best_P = float(P)
-            best_states = st_idx
+def _segment_rdr_variances(
+    seg_bins: List[np.ndarray], sigma0_sq: float, sigmaw_sq: float, rho: float,
+) -> np.ndarray:
+    lengths = np.array([bins.size for bins in seg_bins])
+    variances = segment_mean_variance(lengths, sigma0_sq, sigmaw_sq, rho)
+    if sigmaw_sq > 0 and rho > 0:
+        for s, bins in enumerate(seg_bins):
+            gaps = np.diff(bins)
+            if np.any(gaps > 1):
+                # Skip missing observations while preserving their physical separation.
+                previous_covariance = cross_sum = 0.0
+                for correlation in rho**gaps:
+                    previous_covariance = correlation * (1.0 + previous_covariance)
+                    cross_sum += previous_covariance
+                length = lengths[s]
+                variances[s] = (sigma0_sq + sigmaw_sq * (1.0 + 2.0 * cross_sum / length)) / length
+    return variances + 1e-3
 
-    # Check balanced ploidy ambiguity: e.g. is 2*P or 0.5*P nearly identical in data likelihood (ignoring parsimony)?
-    ambiguous = False
-    if not is_normal and len(P_grid) > 1:
-        # Check if all segments are balanced (a == b) so doubling/halving gives identical RDR & BAF fit
-        a_sel = a_vec[best_states]
-        b_sel = b_vec[best_states]
-        frac_balanced = float(np.sum(seg_w * (a_sel == b_sel)))
-        # Check if nearly all genome bins are balanced (a == b) so doubling/halving gives identical RDR & BAF fit
-        frac_even = float(np.sum(seg_w * (((a_sel + b_sel) % 2) == 0)))
-        if frac_balanced > 0.94 and frac_even > 0.94:
-            ambiguous = True
-            # If the clone has a completely flat RDR profile across the genome (pure 2|2 WGD with 0 focal steps!)
-            # AND internal normal reference cells confirm ~2x DNA library size, resolve flat WGD scale!
-            rdr_spread = float(np.sqrt(np.sum(seg_w * (seg_rdr - 1.0) ** 2)))
-            if rdr_spread < 0.14 and raw_lib_ratio > 1.55:
-                mult = max(2, int(np.round(raw_lib_ratio)))
-                wgd_idx = np.where((a_vec == mult) & (b_vec == mult))[0]
-                if len(wgd_idx) > 0:
-                    best_states = np.full(len(seg_len), int(wgd_idx[0]), dtype=int)
-                    best_P = float(2 * mult)
 
-    return a_vec[best_states], b_vec[best_states], best_P, ambiguous
+def _library_size_evidence(
+    library_sizes: np.ndarray, members: np.ndarray, normals: np.ndarray,
+) -> Optional[Tuple[float, float]]:
+    clone = np.log(library_sizes[members & (library_sizes > 0)])
+    normal = np.log(library_sizes[normals & (library_sizes > 0)])
+    if not clone.size or not normal.size:
+        return None
+    pooled = ((clone.size * np.var(clone) + normal.size * np.var(normal))
+              / max(1, clone.size + normal.size - 2))
+    return float(clone.mean() - normal.mean()), float(pooled * (1 / clone.size + 1 / normal.size) + 0.10**2)
 
 
 def _scan_cell_private_cnas(
@@ -638,26 +723,27 @@ def call_copy_numbers_m3(
     bin_df: pd.DataFrame,
     cfg: CNASeekConfig,
     normal_ref_counts: Optional[np.ndarray] = None,
+    callable_mask: Optional[np.ndarray] = None,
+    verified_normals: Optional[np.ndarray] = None,
+    *,
+    clone_segments: Optional[Dict[int, List[Segment]]] = None,
 ) -> CopyNumberOutput:
     """
     M3 Joint Ploidy & Integer Copy Number Caller (+ optional M2b Single-Cell Private Scan):
-    1. Pools RDR and oriented allele counts per clone across all segments.
+    1. Pools RDR and oriented allele counts on each clone's segments when supplied.
     2. Jointly optimizes clone ploidy P_g = 1/beta_g and integer haplotype states (a, b) using
        both RDR step spacing, allelic Binomial likelihood, and genome-wide normalization consistency.
-    3. Propagates clean clone profiles to cells and optionally scans single-cell residuals for
-       high-confidence cell-private CNAs.
+    3. Couples ploidies on the shared grid, then optionally smooths each tumor clone's local states.
+    4. Propagates clone profiles to cells and optionally scans for high-confidence cell-private CNAs.
     """
     n_bins = rdr.shape[0]
     n_clones = len(unique_clones)
-    n_segs = len(segments)
     state_table = _build_state_table(cfg.max_cn)
-    callable_mask = compute_callable_bin_mask(
-        rdr, raw_counts, normal_ref_counts, clone_int, unique_clones, normal_clones, cfg
-    )
+    if callable_mask is None:
+        callable_mask = compute_callable_bin_mask(
+            rdr, raw_counts, normal_ref_counts, clone_int, unique_clones, normal_clones, cfg,
+        )
     seg_bins = _callable_segment_bins(segments, callable_mask)
-    seg_len = np.array([bins.size for bins in seg_bins])
-    has_callable = seg_len > 0
-    callable_segments = [bins for bins in seg_bins if bins.size]
     chroms = bin_df["chrom"].to_numpy()
     private_mask = None if callable_mask.all() else callable_mask
 
@@ -667,61 +753,119 @@ def call_copy_numbers_m3(
     clone_beta: Dict[str, float] = {}
     clone_ambig: Dict[str, bool] = {}
 
-    # Compute mean raw library size of normal cells if raw_counts available
-    norm_lib_mean = 0.0
-    if raw_counts is not None and np.any(normal_cells):
-        norm_lib_mean = float(np.mean(np.sum(raw_counts[:, normal_cells], axis=0)))
-
+    has_verified = verified_normals is not None and verified_normals.any()
+    normal_mask = verified_normals if has_verified else normal_cells
+    libraries = raw_counts.sum(axis=0, dtype=float) if raw_counts is not None else None
+    calibrated_normals = has_verified
+    if cfg.auto_resolve_flat_wgd and not has_verified and libraries is not None:
+        normal_libraries = libraries[normal_cells & (libraries > 0)]
+        calibrated_normals = normal_libraries.size >= 2 and np.std(np.log(normal_libraries)) < 0.35
+    starts, ends = bin_df["start"].to_numpy(), bin_df["end"].to_numpy()
+    widths = ends - starts + 1
+    all_modes: list[list[PloidyMode]] = []
+    tumor_indices = []
+    selected_modes: dict[int, PloidyMode] = {}
+    clone_grids: dict[int, tuple[List[Segment], np.ndarray]] = {}
+    smoothing_inputs = {}
     for g, cname in enumerate(unique_clones):
-        mask = clone_int == g
-        c_rdr = rdr[:, mask].mean(axis=1)
-        c_A = bin_A[:, mask].sum(axis=1)
-        c_B = bin_B[:, mask].sum(axis=1)
-
-        var_lags = []
-        for lag in (1, 5, 15):
-            if len(c_rdr) > lag + 5:
-                valid = callable_mask[lag:] & callable_mask[:-lag]
-                dl = (c_rdr[lag:] - c_rdr[:-lag])[valid]
-                if not dl.size:
-                    continue
-                mad_l = float(np.median(np.abs(dl - np.median(dl)))) * 1.4826 / np.sqrt(2.0)
-                var_lags.append(mad_l)
-        sigma_rdr = max(var_lags + [0.06])
-
+        clone_ploidy[cname], clone_beta[cname], clone_ambig[cname] = 2.0, 0.5, False
+        is_normal = normal_clones.get(cname, False)
+        members = clone_int == g
+        if not members.any():
+            continue
+        spans = segments
+        if clone_segments is not None and not (n_clones == 1 and is_normal):
+            spans = clone_segments.get(g, segments)
+        bins_by_segment = seg_bins if spans is segments else _callable_segment_bins(spans, callable_mask)
+        seg_len = np.array([bins.size for bins in bins_by_segment], dtype=int)
+        callable_segments = [bins for bins in bins_by_segment if bins.size]
+        if not callable_segments:
+            continue
+        clone_grids[g] = spans, seg_len
+        seg_mb = np.array([widths[bins].sum() / 1e6 for bins in callable_segments])
+        c_rdr = rdr[:, members].mean(axis=1)
+        c_A = bin_A[:, members].sum(axis=1)
+        c_B = bin_B[:, members].sum(axis=1)
+        covariance = estimate_spatial_rdr_covariance(c_rdr, chroms, callable_mask, cfg.bin_size)
+        variances = _segment_rdr_variances(callable_segments, *covariance)
         seg_rdr = np.array([c_rdr[bins].mean() for bins in callable_segments])
         seg_A = np.array([c_A[bins].sum() for bins in callable_segments])
         seg_B = np.array([c_B[bins].sum() for bins in callable_segments])
+        library = None
+        if not is_normal and libraries is not None and normal_mask.any() and (
+            cfg.use_library_size_prior or (cfg.auto_resolve_flat_wgd and calibrated_normals)
+        ):
+            library = partial(_library_size_evidence, libraries, members, normal_mask)
+        modes, clone_ambig[cname] = _infer_clone_ploidy_modes(
+            seg_rdr, seg_A, seg_B, seg_mb, variances, cfg, state_table, library, calibrated_normals,
+            is_normal=is_normal,
+        )
+        if is_normal:
+            selected_modes[g] = modes[0]
+        else:
+            all_modes.append(modes)
+            tumor_indices.append(g)
+            if cfg.segment_viterbi_penalty > 0 and len(callable_segments) > 1:
+                smoothing_inputs[g] = seg_rdr, seg_A, seg_B, seg_mb, variances
 
-        raw_ratio = 0.0
-        if raw_counts is not None and norm_lib_mean > 0:
-            raw_ratio = float(np.mean(np.sum(raw_counts[:, mask], axis=0))) / norm_lib_mean
+    mode_indices = [0] * len(all_modes)
+    union_callable = [bins for bins in seg_bins if bins.size]
+    if cfg.use_tree_ploidy_coupling and all_modes and union_callable:
+        tree_modes = all_modes
+        if clone_segments is not None:
+            # Each union segment lies inside one local segment. Only callable segments have states.
+            union_starts = [bins[0] for bins in union_callable]
+            tree_modes = []
+            for g, modes in zip(tumor_indices, all_modes):
+                spans, seg_len = clone_grids[g]
+                local_ends = [seg.end_bin for seg, length in zip(spans, seg_len) if length]
+                covering = np.searchsorted(local_ends, union_starts, side="right")
+                tree_modes.append([replace(mode, a=mode.a[covering], b=mode.b[covering]) for mode in modes])
+        # Represent each callable run once. Missing bins and chromosome boundaries
+        # interrupt edit coalescence, even inside a segment.
+        callable_indices = np.concatenate(union_callable)
+        segment_indices = np.repeat(np.arange(len(union_callable)), [bins.size for bins in union_callable])
+        neighboring = (
+            (np.diff(callable_indices) == 1)
+            & (chroms[callable_indices[1:]] == chroms[callable_indices[:-1]])
+            & (starts[callable_indices[1:]] == ends[callable_indices[:-1]] + 1)
+        )
+        interval_starts = np.r_[True, ~neighboring | (np.diff(segment_indices) != 0)]
+        contiguous = np.r_[False, neighboring][interval_starts]
+        mode_indices = _resolve_tree_coherent_ploidies(
+            tree_modes, segment_indices[interval_starts], contiguous, cfg,
+        )
 
-        is_norm = normal_clones.get(cname, False)
-        seg_a = np.zeros(n_segs, dtype=int)
-        seg_b = np.zeros(n_segs, dtype=int)
-        P_best, ambig = 2.0, False
-        if callable_segments:
-            seg_a[has_callable], seg_b[has_callable], P_best, ambig = _infer_clone_joint_ploidy_and_cn(
-                seg_rdr=seg_rdr,
-                seg_A=seg_A,
-                seg_B=seg_B,
-                seg_len=seg_len[has_callable],
-                sigma_rdr=sigma_rdr,
-                is_normal=is_norm,
-                raw_lib_ratio=raw_ratio,
-                cfg=cfg,
-                state_table=state_table,
+    selected_modes.update((g, modes[i]) for g, modes, i in zip(tumor_indices, all_modes, mode_indices))
+    for g, mode in selected_modes.items():
+        cname = unique_clones[g]
+        clone_ploidy[cname], clone_beta[cname] = mode.ploidy, 1.0 / mode.ploidy
+        spans, seg_len = clone_grids[g]
+        has_callable = seg_len > 0
+        seg_a = np.zeros(len(spans), dtype=int)
+        seg_b = np.zeros(len(spans), dtype=int)
+        seg_a[has_callable], seg_b[has_callable] = mode.a, mode.b
+        if g in smoothing_inputs:
+            seg_rdr, seg_A, seg_B, seg_mb, variances = smoothing_inputs[g]
+            a_vec, b_vec, totals, p_vec = state_table
+            emissions = _rdr_log_likelihood(seg_rdr, totals, mode.ploidy, variances)
+            emissions += _segment_baf_log_likelihood(seg_A, seg_B, seg_mb, p_vec)
+            emissions[seg_A + seg_B == 0] -= 1e-4 * np.abs(a_vec - b_vec)
+            callable_positions = np.flatnonzero(has_callable)
+            segment_chroms = np.array([spans[i].chrom for i in callable_positions])
+            for lo, hi in _chromosome_spans(segment_chroms):
+                if hi - lo > 1:
+                    states = _potts_viterbi(emissions[lo:hi], cfg.segment_viterbi_penalty)
+                    indices = callable_positions[lo:hi]
+                    seg_a[indices], seg_b[indices] = a_vec[states], b_vec[states]
+        _write_segment_states(spans, callable_mask, seg_len, seg_a, seg_b, clone_hap1[:, g], clone_hap2[:, g])
+        if cfg.detect_clonal_homdel and not normal_clones.get(cname, False):
+            members = clone_int == g
+            c_raw = raw_counts[:, members].sum(axis=1) if raw_counts is not None else None
+            deleted = refine_clonal_homdels(
+                rdr[:, members].mean(axis=1), bin_A[:, members].sum(axis=1), bin_B[:, members].sum(axis=1),
+                c_raw, mode.ploidy, chroms, callable_mask, cfg,
             )
-
-        clone_ploidy[cname] = P_best
-        clone_beta[cname] = 1.0 / P_best
-        clone_ambig[cname] = ambig
-
-        _write_segment_states(segments, callable_mask, seg_len, seg_a, seg_b, clone_hap1[:, g], clone_hap2[:, g])
-        if cfg.detect_clonal_homdel and not is_norm:
-            c_raw = raw_counts[:, mask].sum(axis=1) if raw_counts is not None else None
-            deleted = refine_clonal_homdels(c_rdr, c_A, c_B, c_raw, P_best, chroms, callable_mask, cfg)
             clone_hap1[deleted, g] = 0
             clone_hap2[deleted, g] = 0
 
