@@ -1,0 +1,247 @@
+% !TEX program = xelatex
+% Compile from repo/:
+%   xelatex cnaseek_v2_algorithm_report.tex
+%   xelatex cnaseek_v2_algorithm_report.tex
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist[enumerate]{itemsep=2pt,topsep=4pt}
+\setlist[itemize]{itemsep=2pt,topsep=4pt}
+
+\newcommand{\RDR}{\mathrm{RDR}}
+\newcommand{\BAF}{\mathrm{BAF}}
+\newcommand{\MAD}{\operatorname{MAD}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\SNR}{\mathrm{SNR}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\textbf{CNASeek-v2：低覆盖单细胞单倍型特异性拷贝数与 11 类复杂变异推断算法技术报告}}
+\author{CNASeek-v2 课题组}
+\date{版本基准：\code{main} 分支（\code{c00288e}，涵盖 M0--M5 完整实现）}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+本文系统阐述 CNASeek-v2 在低覆盖单细胞全基因组测序（scDNA-seq，$0.01\times$--$0.2\times$）数据上推断单倍型特异性拷贝数变异（hcCNA）、解析肿瘤亚克隆结构并赋予 11 类复杂变异显式标签的完整算法流程与数学细节。算法围绕五阶段主干展开：（1）基于三后端 BAM/VCF 解析、相位集（\code{PS}）切分单倍型块与零参考保护的深度/等位基因计数提取；（2）跨细胞带符号内积局部定相、Wiener--SVD 先聚类与克隆池化物理距离全局定相闭环；（3）基于平稳指数空间协方差校准的逐克隆精确候选集分段；（4）观测空间尺度不变联合定倍、二倍体根 WGD 进化树耦合及定倍后三级精修；（5）对齐 HCBench 的双轨 11 类复杂 hcCNA 显式标签与统计证据质控。在 124 项本地单元/机制测试与 6 组接入 HCDSIM 演化树引擎的计数级配对基准中，平均 \code{hcCNA\_ACC} 由 $0.6009$ 提升至 $0.8606$（$+25.97$ 个百分点），\code{acCNA\_ACC} 达 $0.9053$，11 类 \code{Macro-F1} 达 $0.902$，为香港服务器真实 HCDSIM BAM 全量评测做好准备。
+\end{abstract}
+
+\section{概述与问题定义}
+
+低覆盖单细胞全基因组测序（典型每细胞测序深度 $0.01\times$--$0.2\times$）可在单细胞分辨率下刻画肿瘤克隆演化，但直接推断有序单倍型拷贝数对 $(a_{m,c}, b_{m,c}) \in \mathbb{Z}_{\ge 0}^2$ 面临四类核心统计困难：
+\begin{enumerate}
+  \item \textbf{单细胞等位基因信号稀疏}：单个 $100\text{ kb}$ 区间内通常仅有 $0$--$2$ 条杂合 SNP 读段，无法直接在单细胞水平估计等位基因频率（$\BAF$）；
+  \item \textbf{扩增引入空间相关覆盖波}：全基因组扩增（WGA）产生兆碱基（Mb）尺度的空间相关波动，克隆池化后泊松方差下降而共享波残余仍然存在；
+  \item \textbf{绝对倍性尺度歧义}：归一化后的相对深度比（$\RDR$）消除了细胞文库总量，使得 $(a,b,P)$ 与 $(2a,2b,2P)$（如二倍体 $1|1$ 与全基因组倍增 $2|2$）在平衡区间具有相同的期望 $\RDR$ 与 $\BAF$；
+  \item \textbf{镜像亚克隆抵消与复杂事件标签缺失}：若对全群体池化定相，50:50 比例的镜像亚克隆（$2|1$ 与 $1|2$）会在群体均值处相互抵消；此外，主流方法通常只输出拷贝数矩阵，缺乏对杂合性丢失（LOH）、臂级/全染色体变异、全基因组倍增（WGD）及镜像亚克隆的显式分类标签与证据质控。
+\end{enumerate}
+
+\subsection{数学建模目标}
+将参考基因组按固定分辨率（默认 $100\text{ kb}$，亦支持 $5\text{ Mb}$）划分为 $M$ 个有序原子区间，并按相集（\code{PS}）切分为 $B$ 个 $50\text{ kb}$ 单倍型块。给定 $N$ 个单细胞的原始读段计数 $Y_{m,c}$、参考基线计数 $R_m$ 以及单倍型块上的两套参考相位等位基因计数 $(A_{k,c}^{(0)}, B_{k,c}^{(0)})$，CNASeek-v2 联合推断：（i）细胞克隆划分 $g(c) \in \{1,\dots,G\}$（支持单克隆 $G=1$）与二倍体正常细胞集合；（ii）染色体级一致的单倍型定向；（iii）每个克隆的绝对平均倍性 $P_g$ 及单细胞有序单倍型拷贝数对 $(a_{m,c}, b_{m,c})$；（iv）对齐 HCBench 标准的 11 类复杂 hcCNA 双轨标签。整体流程如图~\ref{fig:overview} 所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_cnaseek_overview_zh.pdf}
+  \caption{\textbf{CNASeek-v2 算法总体框架（仿 CHISEL Fig.\,1 结构）。}
+  \textbf{a.} 上游读段计数、$50\text{ kb}$ \code{PS} 单倍型块提取与 $\RDR/\BAF$ 计算；
+  \textbf{b.} 异质性感知局部定相、Wiener--SVD 先聚类与克隆池化全局定相闭环（M1）；
+  \textbf{c.} 逐克隆慢波校准精确分段与观测空间 $\RDR/\BAF$ 整数格点联合定倍（M2+M3）；
+  \textbf{d.} 无序 $\{a,b\}$ 到单细胞有序单倍型拷贝数 $(a|b)$ 解析；
+  \textbf{e.} 克隆演化树与 11 类复杂 hcCNA 双轨标签及证据质控（M4）。}
+  \label{fig:overview}
+\end{figure}
+
+\section{步骤一：上游 RDR、相位感知 BAF 提取与自适应窗口（图~\ref{fig:overview}a）}
+
+\subsection{三后端 BAM/VCF 提取与重叠配对去重}
+上游模块（\code{io/bam\_io.py}）支持三种输入形式（单细胞 BAM 目录、细胞清单文件、单文件条形码 BAM）与三种自动回退后端（\code{pysam}、\code{samtools} 与纯 Python \code{PureSam}）。对读段施加未比对、次优/补充比对、PCR 重复与低比对质量过滤，并校验坐标单调性与染色体长度一致性。在杂合 SNP 计数中，为防止双端测序重叠片段对同一位点重复计票，使用最小堆缓存同读段名（\code{QNAME}）的已计位点：重叠两端碱基一致时仅计一次并保留更高碱基质量，碱基冲突则丢弃该重叠观察。三种输入模式统一支持 \code{--min-cell-reads} 深度质控，并将指定正常细胞（\code{known\_normal\_cells}）与参考模式（\code{reference\_mode}）元数据贯穿传递。
+
+\subsection{\code{PS} 切分单倍型块与零参考保护的 RDR 归一化}
+每个原子区间内的杂合位点先按 $50\text{ kb}$ 网格划分，并在 VCF \code{PS} 标签切换处强制拆分块边界；无杂合位点区间保留为零计数块（SNP 荒漠）。深度参考支持三种显式模式：配对正常 BAM（\code{matched\_normal}）、指定二倍体细胞（\code{normal\_cells}）与队列池化均值（\code{cohort\_relative}）。令 $\mathcal{S}=\{m : R_m > 0\}$ 为有参考支持的区间集合，对每个非空细胞 $c$ 在 $\mathcal{S}$ 上执行零参考保护归一化：
+\begin{equation}
+  \tilde{r}_{m,c} = \frac{Y_{m,c}}{R_m}\cdot\frac{\sum_{j\in\mathcal{S}} R_j}{\max\!\left(\sum_{j\in\mathcal{S}} Y_{j,c},\, 1\right)},
+  \qquad
+  r_{m,c} = \frac{\tilde{r}_{m,c}}{\frac{1}{|\mathcal{S}|}\sum_{j\in\mathcal{S}} \tilde{r}_{j,c}} \quad (m \in \mathcal{S}),
+\end{equation}
+对 $m\notin\mathcal{S}$ 置 $r_{m,c}=0$。
+
+\subsection{自适应合并窗口与共享可比对掩码}
+在不降低原子区间分辨率的前提下，沿染色体顺序合并相邻区间，直至每个自适应窗口满足池化 SNP 读段数 $\ge 40$ 且池化总读段数 $\ge 200$（单窗口至多合并 30 个区间），专供聚类与全局定相聚合信息。同时在分割前构建全流程共享的可比对区间掩码 \code{callable\_mask}：若存在正常细胞，将正常平均 $\RDR < 0.40$ 且平均原始计数低于正中位数 $25\%$ 的空洞标记为不可比对（保留正常有深度而肿瘤为零的真实纯合缺失）；若无正常细胞，则联合参考计数与各肿瘤克隆深度支持判定。
+
+\section{步骤二：异质性感知定相与先聚类闭环（图~\ref{fig:overview}b）}
+
+\subsection{镜像保真的局部块定相}
+对第 $k$ 个单倍型块，定义带符号差向量 $D_{k,c} = B_{k,c}^{(0)} - A_{k,c}^{(0)}$ 与总等位读段 $T_{k,c} = A_{k,c}^{(0)} + B_{k,c}^{(0)}$。利用超额平方不平衡量筛选信息块：
+\begin{equation}
+  E_k = \sum_{c=1}^{N}\left(D_{k,c}^2 - T_{k,c}\right),
+  \qquad
+  \mathbb{E}[E_k] = \sum_{c=1}^{N} T_{k,c}(T_{k,c}-1)(2\theta_{k,c}-1)^2.
+\end{equation}
+在平衡二倍体区域 $\mathbb{E}[E_k]=0$，而在任意比例（包括 50:50）镜像亚克隆区域严格为正。仅对 $E_k > 4.0$ 的信息块检测切换，平衡块直接保持参考相位而不做随机翻转。对同染色体相邻信息块 $k', k$（物理中心间距 $d \le 1.5\text{ Mb}$），结合参考面板切换率 $p_0$（默认每 $100\text{ kb}$ 为 $0.015$）定义连续性因子与跨细胞内积得分：
+\begin{equation}
+  \gamma(d) = (1-2p_0)^{d/100\text{ kb}},
+  \qquad
+  s_{\text{same}}(k',k) = \frac{\mathbf{D}_{k'}^\top \mathbf{D}_k}{\sqrt{\|\mathbf{T}_{k'}\|_2 \|\mathbf{T}_k\|_2 + 1}}\cdot \gamma(d),
+\end{equation}
+令 $p_{\text{sw}}(d)=\operatorname{clip}\!\left(\frac{1-\gamma(d)}{2},\,10^{-4},\,0.499\right)$。当 $-2 s_{\text{same}} > \log\frac{1-p_{\text{sw}}(d)}{p_{\text{sw}}(d)}$ 时翻转当前相位；跨 VCF \code{PS} 边界且无跨细胞内积支持时重置为参考方向。定向后聚合至原子区间得到 $(A_{m,c}, B_{m,c})$。
+
+\subsection{正常细胞识别、Wiener--SVD 先聚类与纯平 WGD 分离}
+算法采用「先聚类 $\to$ 克隆池化全局定相 $\to$ 闭环重聚类」流程（\code{clustering.py}）：
+\begin{enumerate}
+  \item \textbf{$5\text{ Mb}$ 低覆盖正常细胞识别}：将单细胞深度按 $5\text{ Mb}$ 粗块平滑（短染色体自动回退至 $2\text{ Mb}$/$1\text{ Mb}$），筛选平均相对偏差 $\delta_c < 0.18$ 的平坦细胞，再施加 $5\text{ Mb}$ 等位基因 $\chi^2$ 平衡检验（含 $1.3\times$ 过离散容差，$p < 10^{-4}$ 拒绝），防止平坦 \code{CNN\_LOH} 肿瘤细胞混入正常组。若提供 \code{known\_normal\_cells} 则直接作为权威正常组。
+  \item \textbf{Wiener 收缩特征与支持 $K\ge 1$ 的 Ward 聚类}：对肿瘤细胞在自适应窗口 $w$ 提取均值 $\RDR$ 与收缩带符号不平衡特征 $I_{w,c}=\bar{r}_{w,c}\frac{B_{w,c}-A_{w,c}}{N_{w,c}+4}$，基于相邻窗口差分方差 $\hat\sigma_{\text{noise}}^2$ 计算 James--Stein/Wiener 收缩权重：
+  \begin{equation}
+    \SNR_w = \frac{\max\!\left(0,\, \Var(X_w) - 1.15\,\hat\sigma_{\text{noise}}^2\right)}{\Var(X_w) + 10^{-6}},
+  \end{equation}
+  将加权 $\RDR$ 与放大 $1.6\times$ 的不平衡特征拼接并经截断 SVD（至多 25 维）降维。当总超额方差比 $< 0.08$、或最优分割 BIC 增益 $\le 0$、或最大轮廓系数 $< 0.11$ 时保留单克隆 $K=1$；否则按 $0.5\,\mathrm{BIC}+0.3\,\mathrm{Silhouette}+0.2\,\mathrm{MergeGap}$ 选定肿瘤克隆数，并将低于最小细胞数（默认 3）的小簇并入最近有效质心。
+  \item \textbf{双模态文库分离正常与纯平 WGD}：在初筛平坦细胞集合及聚类后仍呈平坦平衡（$5\text{ Mb}$ 深度偏差 $<0.12$ 且 $|A-B|/(A+B)<0.10$）的簇上，对 $\log(\text{细胞总读段数})$ 执行多起点 1D 两分量高斯混合 EM（方差下界 $0.05^2$）。仅当 $2(\ell_2 - \ell_1) > 3\log n + 6$、两峰几何均值比 $\ge 1.50$ 且两子簇均满足最小细胞数时，才拆分为低深度 \code{normal} 与高深度纯平 WGD 克隆；单模态等读数文库下不触发拆分。
+\end{enumerate}
+
+\subsection{克隆池化物理距离全局定相与闭环重聚类}
+在自适应窗口 $u$ 上汇总各克隆等位计数 $(A_{u,g}, B_{u,g})$ 与平均深度 $R_{u,g}$，定义标准化跨克隆向量 $v_{u,g}=(B_{u,g}-A_{u,g})/\sqrt{N_{u,g}+1}$ 与信息量 $\chi_u^2=\sum_g v_{u,g}^2$。对每条染色体上满足 $\chi_u^2 \ge \max(4.0,\, 1.6 G)$ 的信息窗口构建两状态链（\code{global\_phasing\_m1}）：相邻信息窗口 $u', u$ 间的同相耦合由真实物理中点间距的参考连续性先验 $\frac{1}{2}\log\frac{1-p_{\text{sw}}(d_{u',u})}{p_{\text{sw}}(d_{u',u})}$ 与短间隙跨克隆向量余弦相似度共同决定——当边缘间距 $\le 1.5\text{ Mb}$、各克隆最大 $\RDR$ 跳变 $< 0.20$ 且 $|\cos(\mathbf{v}_{u'},\mathbf{v}_u)|>0.65$ 时，叠加 $\min(18,\,0.45\sqrt{\chi_{u'}^2\chi_u^2})\cos(\mathbf{v}_{u'},\mathbf{v}_u)\gamma(d_{u',u})$。锚定首个信息窗口后沿链确定全局相位并向间插平衡窗口传播，随后以克隆池化 $\BAF$ 为 1 条伪读段的经验贝叶斯先验计算单细胞定向剂量 $(\phi_1,\phi_2)$，复核最终聚类。
+
+\section{步骤三：逐克隆慢波校准分割与精确候选集动态规划（图~\ref{fig:overview}c 上）}
+
+\subsection{逐克隆独立分段架构}
+若强迫所有克隆共享全克隆断点并集，一方面会把平坦或少变异克隆切碎为上百个短片段，使空间慢波无法在长段内平均抵消；另一方面会令单克隆独有局灶变异承担全克隆通道惩罚而漏检。因此，CNASeek-v2 在 M2 阶段对每个肿瘤克隆独立执行 2 通道（$\RDR + \BAF$）精确分段（\code{segment\_clones\_m2}），正常克隆直接取整条染色体段，同时输出全部断点的有序并集 \code{union\_segments} 供跨克隆树耦合使用。
+
+\subsection{平稳指数空间协方差与高拷贝异方差保护}
+对单个克隆的池化深度序列 $r_g$，在同染色体可比对区间对上按物理滞后 $h\in\{0.1,0.2,0.5,1.0,2.0,4.0\}\text{ Mb}$（粗分辨率如 $5\text{ Mb}$ 回退至滞后 $1,2$ bin）计算稳健半方差 $\hat\gamma(h) = \frac{1}{2}\big(1.4826\cdot\MAD(r_{t+k}-r_t)\big)^2$。在相关长度网格 $\xi\in[0.5,4.0]\text{ Mb}$ 上解析拟合非负最小二乘模型（方差下界 $4\times 10^{-4}$）：
+\begin{equation}
+  \gamma(h) = \sigma_0^2 + \sigma_w^2\left(1 - e^{-h/\xi}\right),
+  \qquad
+  \rho = e^{-\Delta_{\text{bp}}/\xi},
+  \qquad
+  \sigma_{\text{LR}}^2 = \sigma_0^2 + \sigma_w^2\frac{1+\rho}{1-\rho}.
+\end{equation}
+为避免高倍扩增区（如 $6|1$）因泊松方差随拷贝数线性增大而被误切两半，对 $\RDR$ 权重引入高深度异方差缩放 $s_m = \max\!\left(1,\, 0.5+0.5\,\operatorname{clip}(r_{m,g}, 0, 10)\right)$：
+\begin{equation}
+  w^{\RDR}_{m,g} = \frac{\mathbb{I}[m\in\mathrm{callable}]}{\sigma_{\text{LR}}^2\cdot s_m},
+  \qquad
+  w^{\BAF}_{m,g} = \mathbb{I}[m\in\mathrm{callable}]\cdot\omega_{\BAF}\cdot\frac{N_{m,g}}{0.22\cdot\hat\phi_{\text{OD}}},
+\end{equation}
+其中 $\hat\phi_{\text{OD}} \ge 1$ 为高深度 SNP 区间的一阶差分过离散系数，$\omega_{\BAF}=2.2$ 使 RDR 平坦的 \code{CNN\_LOH} 断点得以由 BAF 通道驱动检出。
+
+\subsection{物理尺度候选提议、确定性 NMS 与精确 DP}
+在每条染色体上，利用物理窗口 $\{0.2, 0.6, 1.6, 4.0\}\text{ Mb}$ 的多尺度加权 CUSUM 计算跳变能量，强制保留染色体端点、坐标间隙与掩码跃迁边界，随后做确定性 1D 非极大值抑制（NMS）并补充均匀锚点（上限 $200$ 候选）。在候选边界集上执行\textbf{无近似剪枝的精确动态规划}（分辨率 $\le 250\text{ kb}$ 时最小段长 $2$ bin，断点惩罚 $\beta = 3.2\times 3.5\log(\max(10, m_{\text{chr}}))$），杜绝最小段长下启发式剪枝的次优误差。
+
+\section{步骤四：观测空间联合定倍、进化树 WGD 耦合与单细胞精修（图~\ref{fig:overview}c 下与 \ref{fig:overview}d）}
+
+\subsection{闭式段均值方差与尺度不变观测空间似然}
+对克隆 $g$ 自身分段中的每个可比对段 $s$（含 $L_s$ 个可比对区间、物理长度 $W_s\text{ Mb}$），由拟合协方差 $(\sigma_0^2,\sigma_w^2,\rho)$ 直接给出段均值 $\bar{r}_s$ 的解析方差：
+\begin{equation}
+  v_{\text{mean},s} = \frac{\sigma_0^2}{L_s} + \frac{\sigma_w^2}{L_s}\!\left(\frac{1+\rho}{1-\rho} - \frac{2\rho(1-\rho^{L_s})}{L_s(1-\rho)^2}\right) + 10^{-3},
+\end{equation}
+段内含不可比对缺失间隙时按实际间距 $\Delta$ 精确累加 $\rho^{\Delta}$。
+
+对每个合法单倍型状态 $(a,b)$（总拷贝数 $T=a+b$，考虑单读段测序错误率 $\varepsilon=0.012$ 后期望等位比例 $p_{a,b}=(1-2\varepsilon)\frac{b}{\max(T,1)}+\varepsilon$），在候选平均倍性 $P\in[1.3, 6.5]$ 下定义观测空间 $\RDR$ 与长度封顶二项 $\BAF$ 对数似然：
+\begin{equation}
+  \ell_{\RDR}(s,a,b\mid P) = -\frac{(\bar{r}_s - T/P)^2}{2 v_{\text{mean},s}},
+  \qquad
+  \ell_{\BAF}(s,a,b) = A_s^{\text{eff}}\log(1-p_{a,b}) + B_s^{\text{eff}}\log p_{a,b} - \ell_{\BAF,\mathrm{null}}(s),
+\end{equation}
+其中有效 SNP 读段数按物理长度封顶 $N_s^{\text{eff}}=\min(0.55 N_s,\, 30 + 45 W_s)$。观测空间残差 $(\bar{r}_s - T/P)^2$ 在 $(a,b,P)\mapsto(2a,2b,2P)$ 下严格不变，彻底消除了旧版固定分母对 WGD 的 $4\times$ 人为偏置。
+
+\subsection{鲁棒外点混合、分段无关 MDL 正则与 EM 峰位精炼}
+记每段最优状态似然 $\ell_s^*(P)=\max_{a,b}(\ell_{\RDR}+\ell_{\BAF})$，引入 $2\%$ 外点混合防止微型混合边界碎片劫持全基因组倍性，并加入与分段数无关的 MDL/Occam 复杂度正则项抑制高倍性格点密度过拟合：
+\begin{align}
+  \mathcal{L}_{\text{data}}(P) &= \sum_s \log\!\Big(0.98\,e^{\ell_s^*(P)} + 0.02\,e^{-\max(6.0,\,3.0 W_s)}\Big), \\
+  \mathrm{Score}(P) &= \mathcal{L}_{\text{data}}(P)
+  - 0.08\,G_{\text{Mb}}\!\left(\frac{\bar{T}(P)}{P}-\bar{r}_{\text{genome}}\right)^2
+  - \lambda_{\text{st}} K_{\text{states}}(P)
+  - \lambda_{\text{occ}} D_{\text{eff}}\log\!\left(\max\!\left(1,\frac{P}{2}\right)\right),
+\end{align}
+其中 $K_{\text{states}}(P)$ 为该克隆实际使用的不同状态 $(a,b)$ 数目（$\lambda_{\text{st}}=2.0$），$D_{\text{eff}}=\max(4.0,\,G_{\text{Mb}}/50\text{ Mb})$ 为有效物理基因组域数（$\lambda_{\text{occ}}=0.85$）。在网格与优势段隐含候选点上筛选前 12 个局部峰，按外点后验内点概率 $q_s$ 执行 EM 加权二次闭式迭代精炼至精确观测似然峰 $P^*$，再补评尺度别名 $(P^*/3, P^*/2, 2P^*)$，每克隆保留至多 4 个间距 $\ge 0.40$ 的候选模态。
+
+若某克隆 $\ge 92\%$ 物理长度处于同一平衡态，则标记为内在尺度歧义；在存在经验证或对数文库离散度紧致（$\mathrm{std}(\log L_{\text{norm}})<0.35$，至少 2 细胞）的正常参照且启用 \code{auto\_resolve\_flat\_wgd} 时，对平坦平衡克隆叠加校准文库深度项 $-\frac{1}{2}\big(\overline{\log L_g}-\overline{\log L_{\text{norm}}}-\log(P/2)\big)^2/(v_{\text{pool}}+0.10^2)$。
+
+\subsection{二倍体根 WGD 进化树联合定倍}
+将各肿瘤克隆保留的模态投影至共同并集网格，在以二倍体根 $C_0\equiv(1,1)$ 为起点的有向完全图上联合优化模态分配 $\{m_g\}$（\code{\_ploidy\_tree.py}）。每条有向边 $u\to v$ 允许无倍增（$k=1$，代价 $\lambda_{\text{ev}}\, d_{\text{int}}(C_u, C_v)$，$\lambda_{\text{ev}}=0.25$）或一次 WGD（$k=2$，代价 $\lambda_{\text{wgd}} + \lambda_{\text{ev}}\, d_{\text{int}}(2 C_u, C_v)$，$\lambda_{\text{wgd}}=1.5$），其中 $d_{\text{int}}$ 仅对连续相同拷贝差 $(\Delta a,\Delta b)$ 计一次区间编辑事件。算法结合 Chu--Liu--Edmonds 最小生成有向树与带 512 节点上限的分支定界，严格限定每条谱系至多经历一次 WGD；锁定自身评分优势超过 $12.0$ 的克隆，对未锁定克隆做单点翻转与进化支协同倍增/减半搜索，最大化 $\sum_g \mathrm{Score}(g, m_g) - \mathrm{TreeCost}$。
+
+\subsection{定倍后三级精修}
+锁定克隆倍性 $P_g^*$ 后依次执行：
+\begin{enumerate}
+  \item \textbf{1D Potts--Viterbi 状态平滑}：在每条染色体上以切换惩罚 $1.5\text{ nats}$ 执行线性时间精确 Viterbi 动态规划，平滑孤立慢波毛刺并保留真实局灶事件；
+  \item \textbf{后置负二项局灶纯合缺失（\code{DEL 0|0}）精修}：在可比对区间扫描满足 $r_{m,g}\le\min(0.15,\,0.35/P_g^*)$ 且连续 $\ge 2$ bin（粗分箱 $\ge 1$）的低深度谷底，核验单拷贝期望读段 $\ge 25$、观测 $\le 12\%$ 期望与 SNP 枯竭后，经空间相关负二项对数似然比检验（$\mathrm{LLR}\ge 8.0$）召回局灶 \code{0|0}；
+  \item \textbf{单细胞残差私有 CNA 扫描（M2b）}：在滑动窗预筛触发的染色体上运行单细胞 2 通道残差 DP，以\textbf{父克隆在候选区间内的逐 bin 精确期望 \code{(exp\_rdr, exp\_p)}} 为零假设基准（防止覆盖定相良好的多段异质染色体），仅当单细胞替代态似然增益 $\ge 11.5 + 1.5\log(\max(10, m_{\text{chr}}))$ 时覆盖写入。
+\end{enumerate}
+
+\section{步骤五：双轨 11 类复杂 hcCNA 分类体系与证据质控（图~\ref{fig:overview}e）}
+
+分类模块（\code{classifier.py}）保留并强化 CNASeek 对复杂拷贝数变异赋予显式标签的核心特性，基于有序单倍型 $(a,b)$、参考着丝粒臂坐标与跨克隆互补关系输出全部 11 类事件（表~\ref{tab:taxonomy}），与 HCBench 定义保持一致。
+
+\begin{table}[H]
+  \centering
+  \caption{CNASeek-v2 11 类复杂 hcCNA 分类定义（默认覆盖宽度阈值 $\tau=80\%$）。}
+  \label{tab:taxonomy}
+  \small
+  \renewcommand{\arraystretch}{1.18}
+  \begin{tabular}{@{}p{2.5cm}p{3.4cm}p{9.2cm}@{}}
+    \toprule
+    \textbf{类别分组} & \textbf{事件标签} & \textbf{判定规则} \\
+    \midrule
+    缺失与 LOH & \code{DEL} & $a=0 \land b=0$（局灶纯合缺失在宽幅丢失内保留自身标签） \\
+    （4 类） & \code{CNL\_LOH} & $a+b=1$（$1|0$ 或 $0|1$，拷贝丢失型 LOH） \\
+    & \code{CNN\_LOH} & $a+b=2 \land (a=0 \lor b=0)$（$2|0$ 或 $0|2$，拷贝中性 LOH） \\
+    & \code{CNG\_LOH} & $a+b>2 \land (a=0 \lor b=0)$（如 $3|0, 4|0$，拷贝增益型 LOH） \\
+    \midrule
+    增益（1 类） & \code{DUP} & $a+b>2 \land a>0 \land b>0$（双单倍型均保留的局灶/亚臂增益） \\
+    \midrule
+    臂级与全染色体 & \code{ARM-DEL} / \code{ARM-DUP} & p 臂或 q 臂兼容丢失/双正增益区间的可比对碱基覆盖率 $\ge 80\%$ \\
+    （4 类） & \code{WCL} / \code{WCD} & 常规染色体需 p、q 双臂同时达标；近端着丝粒染色体（如 \code{chr21/22}）按全染色体有效覆盖率 $\ge 80\%$ 晋升 \\
+    \midrule
+    倍增（1 类） & \code{WGD} & 全基因组双正增益覆盖率 $\ge 80\%$；过滤轨额外要求 $a\ge 2 \land b\ge 2$ 占比 $\ge 45\%$ 以剔除三倍体 $2|1$ 误判 \\
+    \midrule
+    亚克隆镜像（1 类） & \code{Mirrored-subclonal-CNA} & 克隆对 $(g_1,g_2)$ 在同一区段满足 $a_{g_1}=b_{g_2},\, b_{g_1}=a_{g_2},\, a_{g_1}\neq b_{g_1}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+算法采用\textbf{双轨输出}：轨 1（Raw）严格按 HCBench 几何规则输出 \code{haplotype\_combined.csv}、\code{minor\_major.csv}、\code{clusters.csv} 与 11 类原始事件表；轨 2（Filtered）逐事件附加置信度与证据质控标记，包括低 SNP 支持/弱纯度 LOH 过滤（总 SNP $<12$ 或主等位纯度 $<0.72$；导出矩阵仅对总拷贝数 $\ge 2$ 的未定 LOH 恢复平衡，不翻转 $1|0\leftrightarrow 0|1$）、非 WGD 三倍体降级（\code{NON\_WGD\_BROAD\_GAIN}）、镜像事件受限对数贝叶斯因子检验（每 bin 上限 40 读段，$\log\mathrm{BF}=\frac{1}{2}\min(z_1^2,z_2^2)\ge 6.0$ 且 $z_1 z_2<0$、双克隆各 $\ge 6$ SNP 读段、定相置信度 $\ge 0.35$）以及不可比对区段标记（\code{UNMAPPABLE}）。另通过 \code{result.to\_cell\_qc\_df(data)} 提供单细胞级质量控制表。
+
+\section{并行工程实现与阶段性验证}
+
+\subsection{有界并行与可复现性}
+逐细胞 BAM 提取、M2 逐克隆$\times$染色体分段与 M2b 单细胞私有扫描均接入统一有界滑动窗口进程池（\code{\_parallel.py}），Windows 采用 \code{spawn}、Linux 集群优先采用 \code{forkserver}，子进程自动通过 \code{threadpoolctl} 锁定 BLAS 单线程并按输入序确定性回填，确保 \code{--threads 1} 与多线程结果比特级一致。
+
+\subsection{本地验证结果与验证边界}
+当前版本（\code{c00288e}）已通过：（1）\textbf{124 项本地单元与机制测试}（全通过、0 警告）；（2）\textbf{6 组接入 HCDSIM 真实演化树引擎的计数级仿真配对基准}（6 条 hg38 常染色体、180 细胞、10 克隆、$100\text{ kb}$、\code{unique\_ratio=0.5}），升级前后同数据对比见表~\ref{tab:bench}。
+
+\begin{table}[H]
+  \centering
+  \caption{6 组冻结 HCDSIM 演化树 + 计数级仿真配对基准（升级前 \code{582f3a7} $\to$ M4 \code{f5dcce7} $\to$ M5 \code{c00288e}）。}
+  \label{tab:bench}
+  \footnotesize
+  \setlength{\tabcolsep}{4.2pt}
+  \begin{tabular}{@{}lcccccccccc@{}}
+    \toprule
+    \textbf{基准场景（$100\text{ kb}$）} & \textbf{旧版 hc} & \textbf{M4 hc} & \textbf{M5 hc} & \textbf{净提升} & \textbf{M5 ac} & \textbf{ARI} & \textbf{WGD F1} & \textbf{Mir F1} & \textbf{Macro-11} & \textbf{耗时} \\
+    \midrule
+    \code{seed=6} ($0.02\times$) & 0.6868 & 0.6292 & \textbf{0.8598} & +17.30 pp & 0.8813 & 1.000 & 1.000 & 0.718 & 0.887 & 20.0\,s \\
+    \code{seed=6} ($0.10\times$) & 0.6508 & 0.7208 & \textbf{0.8595} & +20.87 pp & 0.9185 & 1.000 & 1.000 & 0.815 & 0.913 & 19.8\,s \\
+    \code{seed=17} ($0.02\times$, WGD主导) & 0.3696 & 0.8611 & \textbf{0.9084} & +53.88 pp & 0.9536 & 0.980 & 0.997 & 0.874 & 0.920 & 17.4\,s \\
+    \code{seed=29} ($0.02\times$, 留出树) & 0.6026 & 0.6073 & \textbf{0.8662} & +26.36 pp & 0.9107 & 1.000 & 1.000 & 0.838 & 0.912 & 18.8\,s \\
+    \code{seed=42} ($0.02\times$, 纯二倍体) & 0.5923 & 0.7148 & \textbf{0.8304} & +23.81 pp & 0.8797 & 1.000 & 0 误报 & 0.813 & 0.885 & 19.0\,s \\
+    \code{seed=6} ($0.10\times\to 0.02\times$抽稀) & 0.7035 & 0.6429 & \textbf{0.8391} & +13.56 pp & 0.8878 & 1.000 & 1.000 & 0.742 & 0.896 & 18.8\,s \\
+    \midrule
+    \textbf{6 场景均值} & \textbf{0.6009} & \textbf{0.6960} & \textbf{0.8606} & \textbf{+25.97 pp} & \textbf{0.9053} & \textbf{0.997} & \textbf{0.999 / 0 FP} & \textbf{0.800} & \textbf{0.902} & \textbf{19.0\,s} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{验证边界与香港服务器实测计划}
+表~\ref{tab:bench} 基于 HCDSIM 真实演化树与计数级覆盖波仿真获得，尚未在香港服务器真实比对 BAM/VCF 上完成端到端评测。服务器就绪后，将依次完成：（1）单样本真实 HCDSIM BAM/VCF 上游计数、GC/可比对性特征与 \code{to\_cell\_qc\_df} 核验；（2）全 22 条常染色体在 $100\text{ kb}$ 与 $5\text{ Mb}$ 双尺度下的资源消耗与精度评测；（3）非零参考面板相切换率与等读数文库稳健性验证；（4）使用官方 \code{HCBench} 完成 CNASeek-v2 与 CHISEL、CNRein、SIGNALS、Alleloscope、SEACON 的六算法同场基准对比。
+
+\end{document}
