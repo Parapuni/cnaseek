@@ -105,7 +105,6 @@ def _demo(args: argparse.Namespace) -> None:
 
 
 def _call(args: argparse.Namespace) -> None:
-    reference_mode = None
     if args.matrix_dir is not None:
         data = load_matrix_dir(args.matrix_dir, genome=args.genome)
     else:
@@ -122,19 +121,13 @@ def _call(args: argparse.Namespace) -> None:
         else:
             options.update({name: getattr(args, name) for name in _BARCODE_DEFAULTS})
             data = extract_from_barcoded_bam(args.barcoded_bam, args.phased_vcf, **options)
-        if args.normal_bam is not None:
-            reference_mode = "matched_normal"
-        elif args.normal_cells is not None:
-            reference_mode = "normal_cells"
-        else:
-            reference_mode = "cohort_relative"
         if args.save_matrices is not None:
             save_matrix_dir(data, args.save_matrices, overwrite=args.overwrite)
 
     config = get_preset_config(args.preset, genome=args.genome, bin_size=args.bin_size, n_jobs=args.threads)
     result = CNASeekPipeline(config=config).run(data)
     export_result_for_hcbench(
-        result, args.outdir, overwrite=args.overwrite, reference_mode=reference_mode,
+        result, args.outdir, overwrite=args.overwrite, reference_mode=result.reference_mode,
     )
     print(f"Saved CNASeek {args.preset} predictions to {args.outdir}")
 

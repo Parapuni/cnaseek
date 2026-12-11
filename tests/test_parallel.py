@@ -117,9 +117,9 @@ def test_pipeline_parallel_parity(preset, mask_bin, mirrored_input, worker_pids,
     assert worker_pids == {}
     parallel = CNASeekPipeline(get_preset_config(preset, n_jobs=2)).run(data)
 
-    # Thirteen eligible cells are split into four chunks of sizes 4, 4, 4 and 1.
+    # Two tumor clones span three chromosomes. Thirteen cells make four private-scan chunks.
     assert {stage: len(pids) for stage, pids in worker_pids.items()} == {
-        "M2 segmentation": 3, "M2b private scan": 4,
+        "M2 segmentation": 6, "M2b private scan": 4,
     }
     assert all(pid != os.getpid() for pids in worker_pids.values() for pid in pids)
     assert parallel.segments == serial.segments

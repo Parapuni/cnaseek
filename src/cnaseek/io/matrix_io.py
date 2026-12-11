@@ -2,6 +2,7 @@
 
 from bisect import bisect_right
 import csv
+import json
 from pathlib import Path
 import re
 from typing import Dict
@@ -142,6 +143,20 @@ def load_matrix_dir(indir: Path | str, genome: str = "hg38") -> CNASeekInput:
         if not np.isfinite(normal_ref).all():
             raise ValueError("normal_ref summed counts must be finite")
 
+    metadata_path = indir / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
+    if not isinstance(metadata, dict):
+        raise ValueError("metadata.json must contain an object")
+    known_normals = metadata.get("known_normal_cells")
+    if known_normals is not None and (
+        not isinstance(known_normals, list)
+        or any(not isinstance(cell, str) or cell not in cells for cell in known_normals)
+    ):
+        raise ValueError("metadata.json known_normal_cells must list IDs from the RDR matrix")
+    reference_mode = metadata.get("reference_mode")
+    if reference_mode is not None and not isinstance(reference_mode, str):
+        raise ValueError("metadata.json reference_mode must be a string")
+
     return CNASeekInput(
         regions=[f"{chrom}:{start}-{end}" for chrom, start, end in bins],
         cell_names=cells,
@@ -152,6 +167,8 @@ def load_matrix_dir(indir: Path | str, genome: str = "hg38") -> CNASeekInput:
         raw_counts=raw.loc[bins, cells].to_numpy(dtype=float, copy=True) if raw is not None else None,
         normal_ref_counts=normal_ref,
         block_regions=[f"{chrom}:{start}-{end}" for chrom, start, end in blocks],
+        known_normal_cells=known_normals,
+        reference_mode=reference_mode,
     )
 
 
@@ -181,7 +198,13 @@ def save_matrix_dir(
 
     destination = Path(outdir)
     filenames = {f"{name}{suffix}" for name in _MATRIX_NAMES for suffix in (".tsv", ".csv")}
+    filenames.add("metadata.json")
+    metadata = {key: value for key, value in (
+        ("known_normal_cells", data.known_normal_cells), ("reference_mode", data.reference_mode)
+    ) if value is not None}
     with _stage_output_dir(destination, filenames, overwrite) as staged:
+        if metadata:
+            (staged / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
         for name, (values, regions, columns) in tables.items():
             table = pd.DataFrame(values, index=regions, columns=columns)
             table.to_csv(staged / f"{name}.tsv", sep="\t", index_label="region")
