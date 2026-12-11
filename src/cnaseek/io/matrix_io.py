@@ -156,6 +156,14 @@ def load_matrix_dir(indir: Path | str, genome: str = "hg38") -> CNASeekInput:
     reference_mode = metadata.get("reference_mode")
     if reference_mode is not None and not isinstance(reference_mode, str):
         raise ValueError("metadata.json reference_mode must be a string")
+    block_regions = [f"{chrom}:{start}-{end}" for chrom, start, end in blocks]
+    phase_sets = metadata.get("block_phase_sets")
+    if phase_sets is not None and (
+        not isinstance(phase_sets, dict)
+        or phase_sets.keys() - set(block_regions)
+        or any(not isinstance(value, str) for value in phase_sets.values())
+    ):
+        raise ValueError("metadata.json block_phase_sets must map allele block regions to phase set IDs")
 
     return CNASeekInput(
         regions=[f"{chrom}:{start}-{end}" for chrom, start, end in bins],
@@ -166,9 +174,10 @@ def load_matrix_dir(indir: Path | str, genome: str = "hg38") -> CNASeekInput:
         block_to_bin=_map_blocks(bins, blocks),
         raw_counts=raw.loc[bins, cells].to_numpy(dtype=float, copy=True) if raw is not None else None,
         normal_ref_counts=normal_ref,
-        block_regions=[f"{chrom}:{start}-{end}" for chrom, start, end in blocks],
+        block_regions=block_regions,
         known_normal_cells=known_normals,
         reference_mode=reference_mode,
+        block_phase_sets=[phase_sets.get(region) for region in block_regions] if phase_sets is not None else None,
     )
 
 
@@ -202,6 +211,13 @@ def save_matrix_dir(
     metadata = {key: value for key, value in (
         ("known_normal_cells", data.known_normal_cells), ("reference_mode", data.reference_mode)
     ) if value is not None}
+    if data.block_phase_sets is not None:
+        if len(data.block_phase_sets) != len(blocks):
+            raise ValueError("block_phase_sets length must match the number of allele blocks")
+        metadata["block_phase_sets"] = {
+            region: phase_set for region, phase_set in zip(blocks, data.block_phase_sets)
+            if phase_set is not None
+        }
     with _stage_output_dir(destination, filenames, overwrite) as staged:
         if metadata:
             (staged / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")

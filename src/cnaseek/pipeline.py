@@ -45,6 +45,7 @@ class CNASeekInput:
     block_regions: Optional[List[str]] = None     # (n_blocks,) 1-based inclusive block labels
     known_normal_cells: Optional[List[str]] = None
     reference_mode: Optional[str] = None
+    block_phase_sets: Optional[List[Optional[str]]] = None  # Per-block VCF phase set IDs when supplied
 
 
 @dataclass
@@ -77,7 +78,6 @@ class CNASeekResult:
                 self.classification.clone_segments_df["filtered_type"] == "UNRESOLVED_LOW_SNP"
             ]
             if not bad.empty:
-                reg_to_idx = {r: idx for idx, r in enumerate(self.bin_df["region"])}
                 starts = self.bin_df["start"].to_numpy()
                 ends = self.bin_df["end"].to_numpy()
                 chroms = self.bin_df["chrom"].to_numpy()
@@ -89,11 +89,11 @@ class CNASeekResult:
                         & (ends <= int(row["End"]))
                     )
                     # Revert zero-evidence LOH (e.g. 2|0 on SNP desert) to balanced total CN (1|1)
-                    tot = h1[np.ix_(b_mask, cl_mask)] + h2[np.ix_(b_mask, cl_mask)]
+                    index = np.ix_(b_mask, cl_mask)
+                    tot = h1[index] + h2[index]
                     half_a = tot // 2
-                    half_b = tot - half_a
-                    h1[np.ix_(b_mask, cl_mask)] = half_a
-                    h2[np.ix_(b_mask, cl_mask)] = half_b
+                    h1[index] = np.where(tot >= 2, half_a, h1[index])
+                    h2[index] = np.where(tot >= 2, tot - half_a, h2[index])
 
         comb = np.char.add(np.char.add(h1.astype(str), "|"), h2.astype(str))
         df = pd.DataFrame(comb, columns=self.cell_names)
@@ -136,6 +136,26 @@ class CNASeekResult:
                 "is_normal_cell": self.clustering.normal_cells,
             }
         )
+
+    def to_cell_qc_df(self, data: CNASeekInput) -> pd.DataFrame:
+        """Report per-cell depth, allele coverage, and MAD of within-chromosome RDR differences.
+
+        Total depth is missing for inputs without raw counts. Lag-1 MAD is missing
+        when no chromosome contains at least two bins.
+        """
+        if list(data.cell_names) != list(self.cell_names):
+            raise ValueError("QC input cells must match the result cell order")
+        chroms = self.bin_df["chrom"].to_numpy()
+        diffs = np.diff(data.rdr, axis=0)[chroms[1:] == chroms[:-1]]
+        mad = np.median(np.abs(diffs - np.median(diffs, axis=0)), axis=0) if len(diffs) else np.nan
+        qc = self.to_clusters_df()
+        qc.insert(2, "total_reads", data.raw_counts.sum(axis=0) if data.raw_counts is not None else np.nan)
+        qc.insert(3, "total_snp_reads", data.block_A.sum(axis=0) + data.block_B.sum(axis=0))
+        qc.insert(4, "rdr_mad_lag1", mad)
+        return qc[[
+            "cell_id", "clone_id", "total_reads", "total_snp_reads", "rdr_mad_lag1",
+            "is_normal_cell", "confidence",
+        ]]
 
 
 class CNASeekPipeline:
@@ -212,7 +232,8 @@ class CNASeekPipeline:
             # Original V0 pipeline order: Local Phasing -> Global Phasing -> Ward Clustering
             if cfg.use_het_local_phasing:
                 _, _, bA, bB = local_phasing_m1(
-                    data.block_A, data.block_B, data.block_to_bin, bin_df, cfg
+                    data.block_A, data.block_B, data.block_to_bin, bin_df, cfg,
+                    block_regions=data.block_regions, block_phase_sets=data.block_phase_sets,
                 )
                 denom = bA + bB
                 baf_loc = np.where(denom > 0, bB / np.maximum(denom, 1.0), 0.5)
@@ -237,7 +258,8 @@ class CNASeekPipeline:
             # M1 Closed-Loop Order:
             # 1) Multi-cell heterogeneity-aware local block orientation (no pooled-balance random flip!)
             ori_bA, ori_bB, loc_bin_A, loc_bin_B = local_phasing_m1(
-                data.block_A, data.block_B, data.block_to_bin, bin_df, cfg
+                data.block_A, data.block_B, data.block_to_bin, bin_df, cfg,
+                block_regions=data.block_regions, block_phase_sets=data.block_phase_sets,
             )
             # 2) Initial K=1-capable Wiener-shrunk clustering on adaptive windows
             init_clusters = cluster_cells_m1(
@@ -250,7 +272,7 @@ class CNASeekPipeline:
                 cfg=cfg,
                 verified_normals=verified_normals,
             )
-            # 3) Clone-pooled precision-weighted global chromosome phasing (2-state Viterbi)
+            # 3) Clone-pooled precision-weighted global chromosome phasing
             if cfg.use_weighted_global_phasing:
                 phasing_out = global_phasing_m1(
                     rdr=data.rdr,

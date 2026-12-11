@@ -622,7 +622,20 @@ def _scan_cell_private_cnas(
                 base_mask = (a_vec == c_a) & (b_vec == c_b)
                 if not np.any(base_mask):
                     continue
-                ll_base = float(ll_tot[np.where(base_mask)[0][0]])
+                ll_mode = float(ll_tot[np.where(base_mask)[0][0]])
+                # When [s, e) spans multiple distinct parent clone segments, score the
+                # parent clone using its actual per-bin expected RDR and BAF rather than
+                # its mode state so well-phased heterogeneous chromosomes are never
+                # overwritten as a single whole-chromosome "private" state.
+                if np.any(clone_a[bins] != c_a) or np.any(clone_b[bins] != c_b):
+                    exp_r_seg = float(np.mean(exp_rdr[bins]))
+                    ll_r_parent = -0.5 * eff_L * ((mean_x - exp_r_seg) ** 2) / var_r
+                    ll_b_parent = float(
+                        np.sum(cell_A[bins] * np.log1p(-exp_p[bins]) + cell_B[bins] * np.log(exp_p[bins]))
+                    ) * 0.75
+                    ll_base = max(ll_mode, ll_r_parent + ll_b_parent)
+                else:
+                    ll_base = ll_mode
                 best_st = int(np.argmax(ll_tot))
                 ll_best = float(ll_tot[best_st])
 

@@ -29,7 +29,7 @@ class CNASeekConfig:
     v0_em_restarts: int = 10             # EM restarts for V0 bin-level minor allele frequency
     v0_bootstrap_iters: int = 15         # Parametric bootstrap iterations for V0 imbalance threshold
     v0_tau_min: float = 0.02             # Floor on V0 detectable allelic imbalance
-    phase_switch_prob: float = 0.015     # Expected reference-panel switch prob between adjacent 50kb/100kb units
+    phase_switch_prob: float = 0.015     # Expected reference-panel switch probability per 100 kb
     cluster_first: bool = True           # True: initial clustering BEFORE global chromosome phasing
     use_weighted_global_phasing: bool = True
 

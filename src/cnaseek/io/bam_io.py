@@ -393,12 +393,13 @@ class _ContigGrid:
 def _build_grid(
     lengths: dict[str, int], snps_by_chrom: dict[str, list[PhasedSNP]], bin_size: int,
     block_size: int, genome: str, *, custom_lengths: bool,
-) -> tuple[list[str], list[str], np.ndarray, dict[str, _ContigGrid]]:
+) -> tuple[list[str], list[str], np.ndarray, dict[str, _ContigGrid], list[str | None]]:
     regions = []
     if not custom_lengths:
         regions = generate_reference_bins(bin_size, genome, list(lengths))["region"].tolist()
 
     block_regions = []
+    block_phase_sets = []
     block_to_bin = []
     grids = {}
     bin_offset = 0
@@ -419,16 +420,18 @@ def _build_grid(
                 snp_blocks.extend([len(block_regions)] * len(tile))
                 block_regions.append(f"{chrom}:{start}-{end}")
                 block_to_bin.append(parent)
+                block_phase_sets.append(tile[0].phase_set if tile else None)
             else:
-                for _, run in groupby(tile, key=lambda snp: snp.phase_set):
+                for phase_set, run in groupby(tile, key=lambda snp: snp.phase_set):
                     same_phase = list(run)
                     snp_blocks.extend([len(block_regions)] * len(same_phase))
                     block_regions.append(f"{chrom}:{same_phase[0].pos}-{same_phase[-1].pos}")
                     block_to_bin.append(parent)
+                    block_phase_sets.append(phase_set)
             first = stop
         grids[chrom] = _ContigGrid(bin_offset, snps, positions, snp_blocks)
         bin_offset += (length + bin_size - 1) // bin_size
-    return regions, block_regions, np.asarray(block_to_bin, dtype=int), grids
+    return regions, block_regions, np.asarray(block_to_bin, dtype=int), grids, block_phase_sets
 
 
 def _alleles(read: Alignment, grid: _ContigGrid, min_baseq: int) -> Iterable[tuple[int, int, int, int]]:
@@ -582,7 +585,7 @@ def _extract(
     normal_bam: Path | str | None = None, normal_cells: Path | str | Sequence[str] | None = None,
     cohort_relative: bool = False, ref_fasta: Path | str | None = None, min_mapq: int = 20,
     min_baseq: int = 15, backend: AlignmentBackend | None = None, barcode_tag: str | None = None,
-    cell_barcodes: Path | str | Sequence[str] | None = None, min_cell_reads: int = 10_000,
+    cell_barcodes: Path | str | Sequence[str] | None = None, min_cell_reads: int = 0,
     n_jobs: int = 1,
 ) -> CNASeekInput:
     validate_n_jobs(n_jobs)
@@ -610,11 +613,12 @@ def _extract(
         normal_reader, normal_sq = _open_header(normal_path, selected, ref_fasta, backend)
 
     snps = _load_phased_snps(Path(phased_vcf), vcf_sample, selected)
-    regions, block_regions, mapping, grids = _build_grid(
+    regions, block_regions, mapping, grids, block_phase_sets = _build_grid(
         selected, snps, bin_size, block_size, genome, custom_lengths=contig_lengths is not None,
     )
 
     barcode_columns = None
+    discovered_totals = None
     if barcode_tag is None:
         cells = [cell for cell, _ in alignments]
     else:
@@ -624,6 +628,7 @@ def _extract(
                 barcode_tag=barcode_tag, include_bases=False,
             )) as reads:
                 totals = Counter(read.barcode for _, read in reads if read.barcode)
+            discovered_totals = totals
             cells = sorted(cell for cell, total in totals.items() if total >= min_cell_reads)
             if not cells:
                 raise ValueError("No cells retained after applying min_cell_reads")
@@ -633,6 +638,11 @@ def _extract(
         barcode_columns = {cell: i for i, cell in enumerate(cells)}
 
     designated = _read_ids(normal_cells, "Normal cells") if normal_cells is not None else None
+    if designated is not None:
+        available = set(discovered_totals) if discovered_totals is not None else set(cells)
+        missing = set(designated) - available
+        if missing:
+            raise ValueError(f"Unknown or unretained normal cell IDs: {sorted(missing)}")
     raw = np.zeros((len(regions), len(cells)), dtype=np.int64)
     allele_a = np.zeros((len(block_regions), len(cells)), dtype=np.int64)
     allele_b = np.zeros_like(allele_a)
@@ -663,6 +673,18 @@ def _extract(
                 reads, grids, bin_size, raw, min_baseq,
                 barcode_columns=barcode_columns, allele_counts=(allele_a, allele_b),
             )
+    if min_cell_reads > 0:
+        keep = raw.sum(axis=0) >= min_cell_reads
+        if not keep.any():
+            raise ValueError("No cells retained after applying min_cell_reads")
+        cells = [cell for cell, retained in zip(cells, keep) if retained]
+        if not keep.all():
+            raw, allele_a, allele_b = raw[:, keep], allele_a[:, keep], allele_b[:, keep]
+        if designated is not None:
+            retained_ids = set(cells)
+            designated = [cell for cell in designated if cell in retained_ids]
+            if not designated:
+                raise ValueError("No designated normal cells retained after applying min_cell_reads")
     if barcode_columns is not None and not (allele_a.any() or allele_b.any()):
         raise ValueError("No usable allele observations across retained cells")
 
@@ -685,11 +707,12 @@ def _extract(
         normal_ref_counts=reference, block_regions=block_regions,
         known_normal_cells=designated,
         reference_mode=reference_mode,
+        block_phase_sets=block_phase_sets if any(ps not in (None, "__default__") for ps in block_phase_sets) else None,
     )
 
 
 def extract_from_bam_dir(
-    bam_dir: Path | str, phased_vcf: Path | str, *, n_jobs: int = 1, **options,
+    bam_dir: Path | str, phased_vcf: Path | str, *, min_cell_reads: int = 0, n_jobs: int = 1, **options,
 ) -> CNASeekInput:
     """Extract from sorted per-cell BAM, SAM, or SAM.gz files of a single format.
 
@@ -706,11 +729,11 @@ def extract_from_bam_dir(
     _validate_ids([cell for cell, _ in alignments], "Alignment directory")
     if len(formats) > 1:
         raise ValueError("Alignment directory contains mixed formats; use a manifest for mixed inputs")
-    return _extract(alignments, phased_vcf, n_jobs=n_jobs, **options)
+    return _extract(alignments, phased_vcf, min_cell_reads=min_cell_reads, n_jobs=n_jobs, **options)
 
 
 def extract_from_bam_manifest(
-    manifest_path: Path | str, phased_vcf: Path | str, *, n_jobs: int = 1, **options,
+    manifest_path: Path | str, phased_vcf: Path | str, *, min_cell_reads: int = 0, n_jobs: int = 1, **options,
 ) -> CNASeekInput:
     """Extract from a two-column TSV listing cell IDs and paths relative to the manifest.
 
@@ -728,12 +751,12 @@ def extract_from_bam_manifest(
                 raise ValueError(f"{manifest}: expected two columns, cell_id and path")
             alignments.append((row[0], manifest.parent / row[1]))
     _validate_ids([cell for cell, _ in alignments], "Alignment manifest")
-    return _extract(alignments, phased_vcf, n_jobs=n_jobs, **options)
+    return _extract(alignments, phased_vcf, min_cell_reads=min_cell_reads, n_jobs=n_jobs, **options)
 
 
 def extract_from_barcoded_bam(
     bam_path: Path | str, phased_vcf: Path | str, barcode_tag: str = "CB",
-    cell_barcodes: Path | str | Sequence[str] | None = None, min_cell_reads: int = 10_000,
+    cell_barcodes: Path | str | Sequence[str] | None = None, min_cell_reads: int = 0,
     *, n_jobs: int = 1, **options,
 ) -> CNASeekInput:
     """Extract exact barcode tags from a single stream, regardless of n_jobs.

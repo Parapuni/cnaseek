@@ -1,7 +1,7 @@
 """Local and global haplotype phasing modules (V0 baseline and M1 heterogeneity-aware upgrades)."""
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -214,12 +214,44 @@ def global_phasing_v0(
     )
 
 
+_MAX_PHASE_LINK_BP = 1_500_000
+
+
+def _phase_continuity(distance_bp, switch_prob: float):
+    return (1.0 - 2.0 * switch_prob) ** (np.maximum(distance_bp, 0) / 100_000.0)
+
+
+def _switch_log_odds(continuity):
+    p_switch = np.clip(0.5 * (1.0 - continuity), 1e-4, 0.499)
+    return np.log((1.0 - p_switch) / p_switch)
+
+
+def _block_midpoints(bin_df, block_to_bin, block_regions):
+    if block_regions is not None:
+        return np.array([
+            (int(start) + int(end)) / 2.0
+            for start, end in (region.rsplit(":", 1)[1].split("-") for region in block_regions)
+        ])
+
+    # Count matrices without block coordinates place their ordered blocks evenly within each bin.
+    _, first, inverse, counts = np.unique(
+        block_to_bin, return_index=True, return_inverse=True, return_counts=True,
+    )
+    starts = bin_df["start"].to_numpy()[block_to_bin]
+    ends = bin_df["end"].to_numpy()[block_to_bin]
+    fraction = (np.arange(len(block_to_bin)) - first[inverse] + 0.5) / counts[inverse]
+    return starts + (ends - starts + 1) * fraction - 0.5
+
+
 def local_phasing_m1(
     block_A: np.ndarray,
     block_B: np.ndarray,
     block_to_bin: np.ndarray,
     bin_df: pd.DataFrame,
     cfg: CNASeekConfig,
+    *,
+    block_regions: Optional[List[str]] = None,
+    block_phase_sets: Optional[List[Optional[str]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     M1a Multi-Cell Heterogeneity-Aware Local Block Phasing with Reference Phase Anchor:
@@ -239,40 +271,40 @@ def local_phasing_m1(
     # Signal strength per block across cells: excess squared imbalance over Binomial(T, 0.5) variance (= T)
     excess = np.sum(D_mat ** 2 - T_mat, axis=1)  # E[D^2 - T] = sum_c T_c(T_c - 1)(2*theta_c - 1)^2
 
-    sw_p = np.clip(cfg.phase_switch_prob, 1e-4, 0.45)
-    prior_pen = float(np.log((1.0 - sw_p) / sw_p))
+    sw_p = float(np.clip(cfg.phase_switch_prob, 0.0, 0.5))
+    midpoints = _block_midpoints(bin_df, block_to_bin, block_regions)
+    phase_sets = block_phase_sets if block_phase_sets is not None else [None] * n_blocks
 
     block_signs = np.ones(n_blocks, dtype=int)
-    i = 0
-    while i < n_blocks:
-        ch = block_chroms[i]
-        j = i
-        while j < n_blocks and block_chroms[j] == ch:
-            j += 1
+    cur_sign = 1
+    last_inf: Optional[int] = None
+    for k in range(n_blocks):
+        if k == 0 or block_chroms[k] != block_chroms[k - 1]:
+            cur_sign = 1
+            last_inf = None
 
-        # Chain along informative blocks on chromosome ch while anchoring across long diploid gaps
-        # to the input reference-panel phase (never flip independent CNAs across >6-block diploid gaps!)
-        cur_sign = 1
-        last_inf: Optional[int] = None
-        gap_blocks = 0
-        for k in range(i, j):
-            if excess[k] > 4.0:
-                if last_inf is not None and gap_blocks <= 6:
-                    # Cross-cell inner product normalized by noise scale (stitch local block switch errors)
-                    dot = float(np.dot(D_mat[last_inf], D_mat[k]))
-                    denom_scale = float(np.sqrt(np.sum(T_mat[last_inf] ** 2) * np.sum(T_mat[k] ** 2)) + 1.0)
-                    score_same = (dot / np.sqrt(denom_scale))
-                    p_eff = 0.5 * (1.0 - (1.0 - 2.0 * sw_p) ** max(1, gap_blocks))
-                    p_eff = float(np.clip(p_eff, 1e-4, 0.49))
-                    pen_eff = float(np.log((1.0 - p_eff) / p_eff))
-                    if -score_same > score_same + pen_eff:
-                        cur_sign = -cur_sign
-                last_inf = k
-                gap_blocks = 1
-            else:
-                gap_blocks += 1
-            block_signs[k] = cur_sign
-        i = j
+        across_ps = (
+            last_inf is not None and phase_sets[k] is not None
+            and phase_sets[last_inf] is not None and phase_sets[k] != phase_sets[last_inf]
+        )
+        if excess[k] <= 4.0:
+            block_signs[k] = 1 if across_ps else cur_sign
+            continue
+
+        if last_inf is not None:
+            distance = abs(midpoints[k] - midpoints[last_inf])
+            dot = 0.0
+            if distance <= _MAX_PHASE_LINK_BP:
+                dot = float(np.dot(D_mat[last_inf], D_mat[k]))
+                norm = np.sqrt(np.dot(T_mat[last_inf], T_mat[last_inf]) * np.dot(T_mat[k], T_mat[k]))
+                continuity = _phase_continuity(distance, sw_p)
+                score_same = dot / np.sqrt(norm + 1.0) * continuity
+                if -2.0 * score_same > _switch_log_odds(continuity):
+                    cur_sign = -cur_sign
+            if across_ps and dot == 0.0:
+                cur_sign = 1
+        last_inf = k
+        block_signs[k] = cur_sign
 
     flip = block_signs < 0
     ori_bA = np.where(flip[:, None], block_B, block_A)
@@ -297,13 +329,13 @@ def global_phasing_m1(
     windows=None,
 ) -> PhasingOutput:
     """
-    M1c Clone-Pooled Precision-Weighted Global Phasing (Window-Aggregated 2-state Viterbi):
+    M1c Clone-Pooled Precision-Weighted Global Phasing (Window-Aggregated two-state chain):
     - Aggregates clone allele counts on Adaptive Windows (so even 0.01x-0.02x data achieves high
       per-window SNP read counts instead of starving on 50 kb blocks!).
     - Combines multi-clone allelic vector continuity (preserving 50:50 and rare mirrors) with
       a reference-panel Markov continuity prior across balanced diploid stretches.
     """
-    n_blocks, n_cells = block_A.shape
+    n_cells = block_A.shape[1]
     n_bins = len(bin_df)
     uniq_clones = np.unique(clone_labels)
     n_clones = len(uniq_clones)
@@ -314,7 +346,7 @@ def global_phasing_m1(
     np.add.at(raw_bin_A, block_to_bin, block_A)
     np.add.at(raw_bin_B, block_to_bin, block_B)
 
-    # Map bins to coarse phasing units (AdaptiveWindows if provided, else 5-bin ~500kb chunks)
+    # Map bins to coarse phasing units (AdaptiveWindows if provided, otherwise atomic bins)
     if windows is not None:
         n_units = windows.n_windows
         unit_chroms = np.array(windows.window_chroms)
@@ -325,6 +357,12 @@ def global_phasing_m1(
         n_units = n_bins
         unit_chroms = bin_df["chrom"].to_numpy()
         bin_to_unit = np.arange(n_bins, dtype=int)
+
+    starts = bin_df["start"].to_numpy()
+    ends = bin_df["end"].to_numpy()
+    unit_starts = np.array([starts[bins[0]] for bins in unit_bins])
+    unit_ends = np.array([ends[bins[-1]] for bins in unit_bins])
+    unit_midpoints = (unit_starts + unit_ends) / 2.0
 
     clone_A = np.zeros((n_units, n_clones), dtype=float)
     clone_B = np.zeros((n_units, n_clones), dtype=float)
@@ -343,78 +381,49 @@ def global_phasing_m1(
     v_mat = (clone_B - clone_A) / np.sqrt(clone_N + 1.0)  # (n_units, n_clones)
     chi2_stat = np.sum(v_mat ** 2, axis=1)
 
-    sw_p = float(np.clip(cfg.phase_switch_prob, 1e-4, 0.45))
+    sw_p = float(np.clip(cfg.phase_switch_prob, 0.0, 0.5))
     unit_signs = np.ones(n_units, dtype=int)
     unit_conf = np.ones(n_units, dtype=float)
+    inf_thresh = max(4.0, 1.6 * n_clones)
 
     i = 0
     while i < n_units:
-        ch = unit_chroms[i]
-        j = i
-        while j < n_units and unit_chroms[j] == ch:
+        j = i + 1
+        while j < n_units and unit_chroms[j] == unit_chroms[i]:
             j += 1
-        m = j - i
-        if m == 1:
-            unit_signs[i] = 1
-            unit_conf[i] = 1.0
+        if j - i == 1:
             i = j
             continue
 
-        J = np.zeros(m - 1, dtype=float)
-        v_chr = v_mat[i:j]
-        r_chr = clone_R[i:j]
-        chi_chr = chi2_stat[i:j]
-        inf_thresh = max(4.0, 1.6 * n_clones)
+        local_support = chi2_stat[i:j].copy()
+        adjacent_j = 0.5 * _switch_log_odds(_phase_continuity(np.diff(unit_midpoints[i:j]), sw_p))
+        local_support[1:] += adjacent_j
+        local_support[:-1] += adjacent_j
 
-        # Effective reference-panel switch probability per adaptive window (~5-10 blocks)
-        avg_bins_per_unit = max(1.0, float(sum(len(unit_bins[u]) for u in range(i, j))) / m)
-        p_unit = 0.5 * (1.0 - (1.0 - 2.0 * sw_p) ** avg_bins_per_unit)
-        p_unit = float(np.clip(p_unit, 1e-4, 0.45))
-        ref_J = 0.5 * float(np.log((1.0 - p_unit) / p_unit))
-        J[:] = ref_J
+        informative = i + np.flatnonzero(chi2_stat[i:j] >= inf_thresh)
+        prev, curr = informative[:-1], informative[1:]
+        continuity = _phase_continuity(unit_midpoints[curr] - unit_midpoints[prev], sw_p)
+        coupling = 0.5 * _switch_log_odds(continuity)
 
-        prev_inf: Optional[int] = None
-        for l in range(m):
-            if chi_chr[l] >= inf_thresh:
-                if prev_inf is not None and (l - prev_inf) <= 2:
-                    max_rdr_jump = float(np.max(np.abs(r_chr[l] - r_chr[prev_inf])))
-                    # Only stitch across contiguous uniform-RDR segments (avoid flipping independent trans CNAs!)
-                    if max_rdr_jump < 0.20:
-                        dot = float(np.dot(v_chr[prev_inf], v_chr[l]))
-                        norm_prod = float(np.linalg.norm(v_chr[prev_inf]) * np.linalg.norm(v_chr[l]) + 1e-6)
-                        cos_sim = dot / norm_prod
-                        if abs(cos_sim) > 0.65:
-                            strength = min(18.0, 0.45 * np.sqrt(chi_chr[prev_inf] * chi_chr[l])) * cos_sim
-                            if l == prev_inf + 1:
-                                J[l - 1] += strength
-                            else:
-                                J[l - 1] += 0.65 * strength
-                prev_inf = l
+        edge_gap = unit_starts[curr] - unit_ends[prev] - 1
+        rdr_jump = np.max(np.abs(clone_R[curr] - clone_R[prev]), axis=1)
+        can_link = (edge_gap <= _MAX_PHASE_LINK_BP) & (rdr_jump < 0.20)
+        prev_links, curr_links = prev[can_link], curr[can_link]
+        norms = np.sqrt(chi2_stat[prev_links] * chi2_stat[curr_links])
+        cos_sim = np.sum(v_mat[prev_links] * v_mat[curr_links], axis=1) / (norms + 1e-6)
+        strength = np.where(np.abs(cos_sim) > 0.65, np.minimum(18.0, 0.45 * norms) * cos_sim, 0.0)
+        coupling[can_link] += strength * continuity[can_link]
 
-        h0 = 0.25
-        dp = np.zeros((m, 2), dtype=float)
-        back = np.zeros((m, 2), dtype=int)
-        dp[0, 0] = h0
-        dp[0, 1] = -h0
-        for l in range(1, m):
-            jl = J[l - 1]
-            s0 = np.array([dp[l - 1, 0] + jl, dp[l - 1, 1] - jl])
-            back[l, 0] = int(np.argmax(s0))
-            dp[l, 0] = s0[back[l, 0]]
-            s1 = np.array([dp[l - 1, 0] - jl, dp[l - 1, 1] + jl])
-            back[l, 1] = int(np.argmax(s1))
-            dp[l, 1] = s1[back[l, 1]]
+        # The two-state chain has only relative sign scores. With its first orientation
+        # anchored to the reference, each edge independently selects same or opposite phase.
+        # The orientation of intervening balanced windows follows the preceding anchor.
+        if len(informative):
+            signs = np.r_[1, np.cumprod(np.where(coupling < 0, -1, 1))]
+            anchor = np.searchsorted(informative, np.arange(i, j), side="right") - 1
+            unit_signs[i:j] = signs[np.maximum(anchor, 0)]
+            local_support[prev - i] += np.abs(coupling) - adjacent_j[prev - i]
+            local_support[curr - i] += np.abs(coupling) - adjacent_j[curr - i - 1]
 
-        st = int(np.argmax(dp[m - 1]))
-        chr_signs = np.empty(m, dtype=int)
-        for l in range(m - 1, -1, -1):
-            chr_signs[l] = 1 if st == 0 else -1
-            st = back[l, st]
-        unit_signs[i:j] = chr_signs
-
-        local_support = chi_chr.copy()
-        local_support[1:] += np.abs(J)
-        local_support[:-1] += np.abs(J)
         unit_conf[i:j] = 1.0 - np.exp(-0.25 * local_support)
         i = j
 
